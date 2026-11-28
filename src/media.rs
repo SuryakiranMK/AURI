@@ -411,6 +411,16 @@ impl Media {
         let music = display.MusicProperties()?;
         music.SetTitle(&HSTRING::from(item.title.as_str()))?;
         music.SetArtist(&HSTRING::from(item.subtitle.as_str()))?;
+        if !item.extra.is_empty() {
+            let _ = music.SetAlbumTitle(&HSTRING::from(item.extra.as_str()));
+        }
+        if !item.thumb.is_empty() {
+            if let Ok(uri) = windows::Foundation::Uri::CreateUri(&HSTRING::from(item.thumb.as_str())) {
+                if let Ok(stream_ref) = windows::Storage::Streams::RandomAccessStreamReference::CreateFromUri(&uri) {
+                    let _ = display.SetThumbnail(&stream_ref);
+                }
+            }
+        }
         display.Update()
     }
 }

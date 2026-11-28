@@ -133,8 +133,54 @@ pub fn register_protocol() {
     }
 }
 
+#[cfg(windows)]
+pub fn register_app_identity() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    unsafe {
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        use windows::core::w;
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("AURI.MusicPlayer"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy();
+        let key = r"HKCU\Software\Classes\AppUserModelId\AURI.MusicPlayer";
+        let _ = std::process::Command::new("reg")
+            .args(&["add", key, "/v", "DisplayName", "/d", "AURI", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = std::process::Command::new("reg")
+            .args(&["add", key, "/v", "IconUri", "/d", &exe_str, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = std::process::Command::new("reg")
+            .args(&["add", key, "/v", "ShowInSettings", "/t", "REG_DWORD", "/d", "1", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        // Also ensure Start Menu shortcut exists so Windows Shell links the AUMID icon
+        let script = format!(
+            "$p = [Environment]::GetFolderPath('Programs') + '\\AURI.lnk'; \
+             if (-not (Test-Path $p)) {{ \
+                 $ws = New-Object -ComObject WScript.Shell; \
+                 $s = $ws.CreateShortcut($p); \
+                 $s.TargetPath = '{}'; \
+                 $s.Save(); \
+             }}",
+            exe_str.replace('\'', "''")
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(&["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
 #[cfg(not(windows))]
 pub fn register_protocol() {}
+
+#[cfg(not(windows))]
+pub fn register_app_identity() {}
 
 #[cfg(windows)]
 pub fn start_ipc_server(sender: std::sync::mpsc::Sender<app::Event>, ctx: egui::Context) {
@@ -316,6 +362,8 @@ fn main() -> eframe::Result {
         (Some(query), None) if !query.starts_with("--") => (Some(query), false),
         _ => (None, false),
     };
+    register_protocol();
+    register_app_identity();
     enforce_single_instance(pending_join.as_deref());
     let (screen_w, screen_h) = app::screen_size();
     let center_x = ((screen_w - app::WINDOW_SIZE[0]) / 2.0).max(0.0);
