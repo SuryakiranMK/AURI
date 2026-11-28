@@ -687,35 +687,9 @@ pub fn device_icon(device_name: Option<&str>) -> &'static str {
     }
 }
 
-fn topbar_tooltip(response: &Response, title: &str, shortcut: Option<&str>, desc: &str) {
-    describe(response, title);
-    response.clone().on_hover_ui(|ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
-        let pal_color = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
-        Frame::new()
-            .fill(Color32::from_rgb(20, 22, 28))
-            .stroke(Stroke::new(1.0_f32, veil(0.18)))
-            .corner_radius(8.0)
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).font(bold(12.5)).color(TEXT));
-                    if let Some(sc) = shortcut {
-                        ui.add_space(6.0);
-                        let sc_frame = Frame::new()
-                            .fill(pal_color.gamma_multiply(0.18))
-                            .corner_radius(4.0)
-                            .inner_margin(Margin::symmetric(5, 2));
-                        sc_frame.show(ui, |ui| {
-                            ui.label(RichText::new(sc).font(sans(10.5)).color(pal_color));
-                        });
-                    }
-                });
-                if !desc.is_empty() {
-                    ui.label(RichText::new(desc).font(sans(11.0)).color(MUTED));
-                }
-            });
-    });
+fn topbar_tooltip(response: &Response, hint: &str) {
+    describe(response, hint);
+    response.clone().on_hover_text(hint);
 }
 
 fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
@@ -740,7 +714,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     if can_back {
         ui.painter().rect_filled(back_rect, 6.0, veil(0.04 * back_hov));
         ui.painter().text(back_rect.center(), Align2::CENTER_CENTER, icon::CARET_LEFT, solid(16.0), if back_hov > 0.1 { t_color } else { m_color });
-        topbar_tooltip(&back_resp, "Go Back", Some("Alt+←"), "Return to the previous page or search results");
+        topbar_tooltip(&back_resp, "Back");
         if back_resp.clicked() {
             out.push(Action::Back);
         }
@@ -755,7 +729,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     if can_fwd {
         ui.painter().rect_filled(fwd_rect, 6.0, veil(0.04 * fwd_hov));
         ui.painter().text(fwd_rect.center(), Align2::CENTER_CENTER, icon::CARET_RIGHT, solid(16.0), if fwd_hov > 0.1 { t_color } else { m_color });
-        topbar_tooltip(&fwd_resp, "Go Forward", Some("Alt+→"), "Advance to the next page in navigation history");
+        topbar_tooltip(&fwd_resp, "Forward");
         if fwd_resp.clicked() {
             out.push(Action::Forward);
         }
@@ -769,7 +743,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let r_hov = hover_of(ui, &r_resp);
     ui.painter().rect_filled(reload_rect, 6.0, veil(0.04 * r_hov));
     ui.painter().text(reload_rect.center(), Align2::CENTER_CENTER, icon::ARROW_CLOCKWISE, glyph(15.0), if r_hov > 0.1 { t_color } else { m_color });
-    topbar_tooltip(&r_resp, "Reload", Some("Ctrl+R / F5"), "Refresh current page, playlists, and recommendations");
+    topbar_tooltip(&r_resp, "Reload");
     if r_resp.clicked() {
         out.push(Action::Reload);
     }
@@ -842,7 +816,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     }
     let game_color = if is_game || game_hov > 0.1 { pal_color } else { m_color };
     ui.painter().text(game_rect.center(), Align2::CENTER_CENTER, icon::GAME_CONTROLLER, solid(16.0), game_color);
-    topbar_tooltip(&game_resp, "Gaming Mode", Some("Ctrl+Shift+G"), "Zero-overhead background player with customizable in-game Quick HUD overlay");
+    topbar_tooltip(&game_resp, "Gaming Mode");
     if game_resp.clicked() {
         out.push(Action::ToggleGameMode);
     }
@@ -854,7 +828,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let mini_hov = hover_of(ui, &mini_resp);
     ui.painter().rect_filled(mini_rect, 6.0, veil(0.04 * mini_hov));
     ui.painter().text(mini_rect.center(), Align2::CENTER_CENTER, icon::PICTURE_IN_PICTURE, solid(16.0), if mini_hov > 0.1 { pal_color } else { m_color });
-    topbar_tooltip(&mini_resp, "Mini Player Mode", None, "Picture-in-picture floating desktop music player widget");
+    topbar_tooltip(&mini_resp, "Mini Player");
     if mini_resp.clicked() {
         out.push(Action::ToggleMiniMode);
     }
@@ -871,7 +845,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     }
     let diag_color = if is_diag || diag_hov > 0.1 { pal_color } else { m_color };
     ui.painter().text(diag_rect.center(), Align2::CENTER_CENTER, icon::TERMINAL_WINDOW, solid(16.0), diag_color);
-    topbar_tooltip(&diag_resp, "Diagnostics & Live Logs", Some("Ctrl+Shift+L"), "View real-time audio playback telemetry, network logs, and crash reports");
+    topbar_tooltip(&diag_resp, "Diagnostics");
     if diag_resp.clicked() {
         out.push(Action::ToggleDiagnostics);
     }
@@ -884,7 +858,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     let set_hov = hover_of(ui, &set_resp);
     ui.painter().rect_filled(set_rect, 6.0, if is_settings { pal_color.gamma_multiply(0.18) } else { veil(0.04 * set_hov) });
     ui.painter().text(set_rect.center(), Align2::CENTER_CENTER, icon::GEAR_SIX, solid(16.0), if is_settings || set_hov > 0.1 { pal_color } else { m_color });
-    topbar_tooltip(&set_resp, "Settings", Some("Ctrl+,"), "Configure Audio DSP, Equalizer, Appearance, Storage Quota & Hotkeys");
+    topbar_tooltip(&set_resp, "Settings");
     if set_resp.clicked() {
         out.push(Action::SetSettingsTab(SettingsTab::General));
     }
@@ -903,12 +877,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     }
     let dev_color = if dev_open || dev_hov > 0.1 { pal_color } else { m_color };
     ui.painter().text(dev_rect.center(), Align2::CENTER_CENTER, dev_icon, solid(16.0), dev_color);
-
-    let dev_sub = match &cur_dev_name {
-        Some(name) => format!("Active: {name} · Click to switch audio output between headphones, speakers, or monitor"),
-        None => "Active: System Default · Click to switch audio output between headphones, speakers, or monitor".to_string(),
-    };
-    topbar_tooltip(&dev_resp, "Audio Output Device", None, &dev_sub);
+    topbar_tooltip(&dev_resp, "Audio Output");
 
     egui::Popup::menu(&dev_resp)
         .gap(6.0)
@@ -1202,12 +1171,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         ui.painter().rect_stroke(perf_rect, 13.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
         ui.painter().text(perf_rect.center(), Align2::CENTER_CENTER, "⚡ Perf", medium(11.5), m_color);
     }
-    let perf_desc = if perf_on {
-        "Status: Active · Limits UI refresh rate & disables heavy animations for maximum game FPS"
-    } else {
-        "Status: Off · Click to enable CPU/GPU power-saving mode for background gaming"
-    };
-    topbar_tooltip(&perf_resp, "Extreme Performance", None, perf_desc);
+    topbar_tooltip(&perf_resp, "Performance Mode");
     if perf_resp.clicked() {
         out.push(Action::TogglePerformanceMode);
     }
@@ -1234,12 +1198,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     ui.painter().circle_filled(dot_center, 3.5, dot_color);
     ui.painter().circle_stroke(dot_center, 3.5, Stroke::new(1.0_f32, Color32::from_rgb(20, 21, 26)));
 
-    let disc_desc = if disc_on {
-        "Status: Connected · Broadcasts your current playing track and album art to Discord"
-    } else {
-        "Status: Disconnected · Click to broadcast currently playing track & album art to Discord"
-    };
-    topbar_tooltip(&disc_resp, "Discord Rich Presence", None, disc_desc);
+    topbar_tooltip(&disc_resp, "Discord Presence");
     if disc_resp.clicked() {
         out.push(Action::ShowOnDiscord(!disc_on));
     }
@@ -1268,12 +1227,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         ui.painter().circle_filled(team_dot, 3.5, Color32::from_rgb(96, 165, 250));
         ui.painter().circle_stroke(team_dot, 3.5, Stroke::new(1.0_f32, Color32::from_rgb(20, 21, 26)));
     }
-    let team_desc = if in_room {
-        "Session Active · Click to manage room, share code, or view connected listeners"
-    } else {
-        "Host or join a synchronized music listening room with friends"
-    };
-    topbar_tooltip(&team_resp, "Listen Together (Group Sync)", None, team_desc);
+    topbar_tooltip(&team_resp, "Listen Together");
     if team_resp.clicked() {
         out.push(Action::CheckClipboardSync);
     }
@@ -1627,11 +1581,7 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         ui.painter().circle_filled(av_center, 10.0, pal_color.gamma_multiply(0.25));
         ui.painter().text(av_center, Align2::CENTER_CENTER, icon::USER, glyph(12.0), pal_color);
     }
-    let acc_desc = match &app.saved.account {
-        Some(account) if !account.name.is_empty() => format!("Signed in as {} · Click to switch profiles or sign out", account.name),
-        _ => "Sign in to access your YouTube Music library, liked songs, and playlists".to_string(),
-    };
-    topbar_tooltip(&acc_resp, "Account & Profiles", None, &acc_desc);
+    topbar_tooltip(&acc_resp, "Account");
 
     egui::Popup::menu(&acc_resp).gap(6.0).show(|ui| {
         let popup_frame = Frame::new()
