@@ -1579,6 +1579,7 @@ pub enum Action {
     AddToPlaylist(String, Item),
     RemoveFromPlaylist(String, String),
     PromptCreatePlaylist,
+    PromptCreatePlaylistWithSong(Item),
     CancelCreatePlaylist,
     DownloadSong(Item),
     SetMiniBackground(MiniBackground),
@@ -1793,6 +1794,7 @@ pub struct App {
     pub mini_queue_open: bool,
     pub new_playlist_name: String,
     pub creating_playlist: bool,
+    pub playlist_add_target: Option<Item>,
     pub download_queue: std::collections::VecDeque<Item>,
     pub download_active: Option<DownloadState>,
     pub sync: Option<crate::sync::SyncSession>,
@@ -1971,6 +1973,7 @@ impl App {
             mini_queue_open: false,
             new_playlist_name: String::new(),
             creating_playlist: false,
+            playlist_add_target: None,
             download_queue: std::collections::VecDeque::new(),
             download_active: None,
             sync: {
@@ -3700,14 +3703,20 @@ impl App {
                 let name = name.trim();
                 if !name.is_empty() {
                     let id = format!("pl-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
+                    let (songs, notice_msg) = if let Some(target) = self.playlist_add_target.take() {
+                        let msg = format!("Created playlist '{}' with '{}'", name, target.title);
+                        (vec![target], msg)
+                    } else {
+                        (Vec::new(), format!("Created playlist '{}'", name))
+                    };
                     self.saved.playlists.push(CustomPlaylist {
                         id: id.clone(),
                         name: name.to_string(),
-                        songs: Vec::new(),
+                        songs,
                     });
                     self.creating_playlist = false;
                     self.new_playlist_name.clear();
-                    self.notify(format!("Created playlist '{}'", name));
+                    self.notify(notice_msg);
                     self.go(Route::CustomPlaylist(id));
                 }
             }
@@ -3746,10 +3755,17 @@ impl App {
             Action::PromptCreatePlaylist => {
                 self.creating_playlist = true;
                 self.new_playlist_name.clear();
+                self.playlist_add_target = None;
+            }
+            Action::PromptCreatePlaylistWithSong(item) => {
+                self.creating_playlist = true;
+                self.new_playlist_name.clear();
+                self.playlist_add_target = Some(item);
             }
             Action::CancelCreatePlaylist => {
                 self.creating_playlist = false;
                 self.new_playlist_name.clear();
+                self.playlist_add_target = None;
             }
             Action::DownloadSong(item) => {
                 let already_queued = self.download_active.as_ref().map_or(false, |a| a.video_id == item.video_id)

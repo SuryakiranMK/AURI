@@ -2145,8 +2145,10 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
     sign_in_dialog(app, ctx, &mut out);
     update_dialog(app, ctx, &mut out);
     sync_invite_dialog(app, ctx, &mut out);
+    create_playlist_dialog(app, ctx, &mut out);
     diagnostics_modal(app, ctx, &mut out);
     notice(app, ctx, &mut out);
+    create_playlist_dialog(app, ctx, &mut out);
     out
 }
 
@@ -2830,21 +2832,22 @@ fn song_actions(ui: &mut Ui, cx: &mut Cx, item: &Item) {
             });
         }
     }
-    if !cx.playlists.is_empty() {
-        menu_divider(ui);
-        for pl in cx.playlists {
-            let already_in = pl.songs.iter().any(|s| s.video_id == item.video_id);
-            let (p_icon, p_label, p_color) = if already_in {
-                (icon::CHECK, format!("In: {}", pl.name), accent)
+    menu_divider(ui);
+    if menu_row(ui, icon::PLUS, glyph(17.0), accent, "New playlist with song...").clicked() {
+        choice = Some(Action::PromptCreatePlaylistWithSong(item.clone()));
+    }
+    for pl in cx.playlists {
+        let already_in = pl.songs.iter().any(|s| s.video_id == item.video_id);
+        let (p_icon, p_label, p_color) = if already_in {
+            (icon::CHECK, format!("In: {}", pl.name), accent)
+        } else {
+            (icon::PLAYLIST, format!("Add to: {}", pl.name), MUTED)
+        };
+        if menu_row(ui, p_icon, glyph(17.0), p_color, &p_label).clicked() {
+            if already_in {
+                choice = Some(Action::RemoveFromPlaylist(pl.id.clone(), item.video_id.clone()));
             } else {
-                (icon::PLAYLIST, format!("Add to: {}", pl.name), MUTED)
-            };
-            if menu_row(ui, p_icon, glyph(17.0), p_color, &p_label).clicked() {
-                if already_in {
-                    choice = Some(Action::RemoveFromPlaylist(pl.id.clone(), item.video_id.clone()));
-                } else {
-                    choice = Some(Action::AddToPlaylist(pl.id.clone(), item.clone()));
-                }
+                choice = Some(Action::AddToPlaylist(pl.id.clone(), item.clone()));
             }
         }
     }
@@ -2886,7 +2889,10 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
         .is_song()
         .then(|| ui.interact(more_slot, response.id.with("more"), Sense::click()));
     let more_open = more.as_ref().is_some_and(|more| egui::Popup::menu(more).is_open());
-    let engaged = response.hovered() || response.context_menu_opened() || more_open;
+    let more_hov = more.as_ref().is_some_and(|m| m.hovered());
+    let more_clicked = more.as_ref().is_some_and(|m| m.clicked());
+    let pointer_in_row = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| rect.contains(pos)));
+    let engaged = pointer_in_row || response.hovered() || more_hov || response.context_menu_opened() || more_open;
     let hover = ui.ctx().animate_bool_with_time(response.id, engaged, HOVER_TIME);
     let playing = cx.is_playing(item);
     let mid = rect.center().y;
@@ -2921,6 +2927,7 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
 
     let mut right = rect.right() - 14.0;
     let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
+    let mut like_clicked = false;
     if let Some(more) = &more {
         if hover > 0.0 {
             let lift = hover_of(ui, more);
@@ -2947,7 +2954,9 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
                 (glyph(16.0), MUTED.gamma_multiply(hover))
             };
             let hint = if liked { "Remove from Liked songs" } else { "Add to Liked songs" };
-            if icon_button(ui, slot, response.id.with("like"), icon::HEART, font, color, hint).clicked() {
+            let like_resp = icon_button(ui, slot, response.id.with("like"), icon::HEART, font, color, hint);
+            if like_resp.clicked() {
+                like_clicked = true;
                 cx.out.push(Action::Like(item.clone()));
             }
         }
@@ -2985,7 +2994,7 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
     byline(ui, cx.out, item, artist, pos2(left, mid + 10.0), sans(13.0), right - left);
 
     describe(&response, &item.title);
-    if response.clicked() {
+    if response.clicked() && !more_clicked && !like_clicked && !more_open {
         cx.activate(items, index);
     }
     song_menu(&response, cx, item);
@@ -10773,6 +10782,93 @@ fn notice(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
                 out.push(action.clone());
             }
         });
+}
+
+fn create_playlist_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    if !app.creating_playlist {
+        return;
+    }
+    let pal_color = app.saved.theme_palette.color();
+    let frame = Frame::new()
+        .fill(Color32::from_rgb(20, 22, 28))
+        .stroke(Stroke::new(1.0_f32, veil(0.18)))
+        .corner_radius(16.0)
+        .shadow(Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: shade(0.75),
+        })
+        .inner_margin(Margin::same(24));
+
+    let mut create_name = None;
+    let mut cancel = false;
+
+    egui::Modal::new(Id::new("create-playlist-modal"))
+        .frame(frame)
+        .backdrop_color(shade(0.70))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            let width = ui.available_width();
+
+            ui.vertical_centered(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+                ui.painter().circle_filled(icon_rect.center(), 26.0, pal_color.gamma_multiply(0.20));
+                ui.painter().circle_stroke(icon_rect.center(), 26.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.5)));
+                ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icon::PLAYLIST, solid(24.0), pal_color);
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("New Playlist").font(bold(17.5)).color(TEXT));
+                ui.add_space(4.0);
+                if let Some(ref target) = app.playlist_add_target {
+                    paragraph(ui, &format!("Adding track '{}' to your new playlist.", target.title), sans(12.0), MUTED, 2);
+                } else {
+                    paragraph(ui, "Create a custom playlist in your library to organize and play your favorite songs.", sans(12.0), MUTED, 2);
+                }
+            });
+
+            ui.add_space(14.0);
+            let te = egui::TextEdit::singleline(&mut app.new_playlist_name)
+                .hint_text("Enter playlist name...")
+                .desired_width(width)
+                .margin(Margin::symmetric(14, 10));
+            let re = ui.add(te);
+            re.request_focus();
+
+            if re.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                create_name = Some(app.new_playlist_name.trim().to_string());
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                cancel = true;
+            }
+
+            ui.add_space(16.0);
+            let can_create = !app.new_playlist_name.trim().is_empty();
+            let btn_w = (width - 12.0) / 2.0;
+            ui.horizontal(|ui| {
+                if ui.add_sized(vec2(btn_w, 36.0), egui::Button::new(RichText::new("Cancel").color(MUTED))).clicked() {
+                    cancel = true;
+                }
+                let create_btn = ui.add_sized(
+                    vec2(btn_w, 36.0),
+                    egui::Button::new(RichText::new("Create Playlist").font(bold(13.0)).color(if can_create { contrast_text_for(pal_color) } else { FAINT }))
+                        .fill(if can_create { pal_color } else { veil(0.06) }),
+                );
+                if create_btn.clicked() && can_create {
+                    create_name = Some(app.new_playlist_name.trim().to_string());
+                }
+            });
+        });
+
+    if let Some(name) = create_name {
+        if !name.is_empty() {
+            out.push(Action::CreatePlaylist(name));
+        } else {
+            out.push(Action::CancelCreatePlaylist);
+        }
+    } else if cancel {
+        out.push(Action::CancelCreatePlaylist);
+    }
 }
 
 pub fn parse_duration_str_to_ms(s: &str) -> Option<u64> {

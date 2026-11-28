@@ -1,1 +1,1 @@
-3f9bb6a5cf4e14b7d537fe105734b96a6db1371b1efda6074e3eae7d7288c15e  target/release/auri.exe
+6772ff343973f8ae2a19921a1840b09ceea6461de075bc06511e28d06f010045  target/release/auri.exe
