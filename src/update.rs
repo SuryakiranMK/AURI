@@ -74,7 +74,9 @@ fn listed_checksum<'a>(checksums: &'a str, file: &str) -> Option<&'a str> {
         let (checksum, name) = line.split_once(char::is_whitespace)?;
         let checksum = checksum.trim();
         let complete = checksum.len() == 64 && checksum.chars().all(|c| c.is_ascii_hexdigit());
-        (complete && name.trim().trim_start_matches('*') == file).then_some(checksum)
+        let clean = name.trim().trim_start_matches('*').replace('\\', "/");
+        let matches = clean == file || clean.ends_with(&format!("/{file}"));
+        (complete && matches).then_some(checksum)
     })
 }
 
@@ -249,6 +251,8 @@ mod tests {
             "a".repeat(64)
         );
         assert_eq!(listed_checksum(&list, "auri.exe"), Some(good.as_str()));
+        let path_list = format!("{good}  target/release/auri.exe\n");
+        assert_eq!(listed_checksum(&path_list, "auri.exe"), Some(good.as_str()));
         let bom_list = format!("\u{feff}{good}  auri.exe\n");
         assert_eq!(listed_checksum(&bom_list, "auri.exe"), Some(good.as_str()));
         assert_eq!(listed_checksum(&list, "missing.exe"), None);
