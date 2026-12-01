@@ -1,5 +1,5 @@
 use crate::app::{
-    Action, App, BarLayout, Covers, CustomPlaylist, GameHudVariant, Load, MiniBackground, MiniPalette, MiniVariant, PerfProfile, Repeat, Route, SettingsTab, SidebarBrandStyle, StreamQuality, ThemeMode, ThemePreset, TitleBarBrandStyle, Words,
+    Action, App, BarLayout, Covers, CustomPlaylist, GameHudVariant, HistoryEntry, Load, MiniBackground, MiniPalette, MiniVariant, PerfProfile, Repeat, Route, SettingsTab, SidebarBrandStyle, StreamQuality, ThemeMode, ThemePreset, TitleBarBrandStyle, Words,
 };
 use crate::art::Art;
 #[allow(unused_imports)]
@@ -2829,6 +2829,17 @@ fn song_menu(response: &Response, cx: &mut Cx, item: &Item) {
 }
 
 fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Option<usize>) {
+    track_row_with_meta(ui, cx, items, index, number, None);
+}
+
+fn track_row_with_meta(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    items: &[Item],
+    index: usize,
+    number: Option<usize>,
+    history_meta: Option<(Option<&str>, Action)>,
+) {
     let item = &items[index];
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -2878,6 +2889,8 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
     let mut right = rect.right() - 14.0;
     let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
     let mut like_clicked = false;
+    let mut remove_clicked = false;
+    let history_time = history_meta.as_ref().and_then(|(ts, _)| *ts);
     if let Some(more) = &more {
         if hover > 0.0 {
             let lift = hover_of(ui, more);
@@ -2893,6 +2906,25 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
         describe(more, "More");
         egui::Popup::menu(more).gap(4.0).show(|ui| song_actions(ui, cx, item));
         right -= 36.0;
+        if let Some((_, remove_action)) = history_meta {
+            if hover > 0.0 {
+                let rm_slot = Rect::from_center_size(pos2(right - 14.0, mid), Vec2::splat(28.0));
+                let rm_resp = icon_button(
+                    ui,
+                    rm_slot,
+                    response.id.with("rm-hist"),
+                    icon::X,
+                    glyph(14.0),
+                    MUTED.gamma_multiply(hover),
+                    "Remove from history",
+                );
+                if rm_resp.clicked() {
+                    remove_clicked = true;
+                    cx.out.push(remove_action);
+                }
+            }
+            right -= 32.0;
+        }
         label(ui, pos2(right, mid), Align2::RIGHT_CENTER, &item.duration, sans(13.0), MUTED, 60.0);
         right -= 52.0;
         let liked = cx.is_liked(item);
@@ -2911,23 +2943,32 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
             }
         }
         right -= 40.0;
+        if let Some(ts) = history_time {
+            if rect.width() > 540.0 {
+                let ts_w = 136.0;
+                label(ui, pos2(right - 8.0, mid), Align2::RIGHT_CENTER, ts, sans(12.0), FAINT, ts_w);
+                right -= ts_w + 14.0;
+            }
+        }
     } else {
         ui.painter()
             .text(pos2(right - 6.0, mid), Align2::CENTER_CENTER, icon::CARET_RIGHT, glyph(14.0), FAINT);
         right -= 28.0;
     }
     if rect.width() > 700.0 && !item.extra.is_empty() {
-        let column = rect.width() * 0.26;
-        label(
-            ui,
-            pos2(right - column, mid),
-            Align2::LEFT_CENTER,
-            &item.extra,
-            sans(13.0),
-            MUTED,
-            column - 12.0,
-        );
-        right -= column + 20.0;
+        let column = (rect.width() * 0.24).min((right - left - 180.0).max(0.0));
+        if column > 70.0 {
+            label(
+                ui,
+                pos2(right - column, mid),
+                Align2::LEFT_CENTER,
+                &item.extra,
+                sans(13.0),
+                MUTED,
+                column - 12.0,
+            );
+            right -= column + 20.0;
+        }
     }
 
     let title = if playing { accent } else { TEXT };
@@ -2944,7 +2985,7 @@ fn track_row(ui: &mut Ui, cx: &mut Cx, items: &[Item], index: usize, number: Opt
     byline(ui, cx.out, item, artist, pos2(left, mid + 10.0), sans(13.0), right - left);
 
     describe(&response, &item.title);
-    if response.clicked() && !more_clicked && !like_clicked && !more_open {
+    if response.clicked() && !more_clicked && !like_clicked && !remove_clicked && !more_open {
         cx.activate(items, index);
     }
     song_menu(&response, cx, item);
@@ -3383,6 +3424,495 @@ fn local(ui: &mut Ui, cx: &mut Cx, title: &str, symbol: &str, items: &[Item], em
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryDayBucket {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Older,
+    Earlier,
+}
+
+impl HistoryDayBucket {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Today => "TODAY",
+            Self::Yesterday => "YESTERDAY",
+            Self::ThisWeek => "EARLIER THIS WEEK",
+            Self::Older => "OLDER",
+            Self::Earlier => "EARLIER",
+        }
+    }
+}
+
+/// Howard Hinnant's civil-from-days conversion (days since 1970-01-01 -> (year, month 1..=12, day 1..=31)).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+/// Converts a civil date (year, month 1..=12, day 1..=31) to days since 1970-01-01.
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let m = m as i64;
+    let d = d as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn local_utc_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        use std::mem::MaybeUninit;
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        unsafe {
+            let mut local = MaybeUninit::<SYSTEMTIME>::zeroed();
+            let mut utc = MaybeUninit::<SYSTEMTIME>::zeroed();
+            GetLocalTime(local.as_mut_ptr());
+            GetSystemTime(utc.as_mut_ptr());
+            let l = local.assume_init();
+            let u = utc.assume_init();
+            let l_secs = days_from_civil(l.wYear as i32, l.wMonth as u32, l.wDay as u32) * 86400
+                + (l.wHour as i64) * 3600
+                + (l.wMinute as i64) * 60
+                + (l.wSecond as i64);
+            let u_secs = days_from_civil(u.wYear as i32, u.wMonth as u32, u.wDay as u32) * 86400
+                + (u.wHour as i64) * 3600
+                + (u.wMinute as i64) * 60
+                + (u.wSecond as i64);
+            l_secs - u_secs
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+fn format_clock_12h(secs_in_day: i64) -> String {
+    let total_mins = secs_in_day.rem_euclid(86400) / 60;
+    let h24 = (total_mins / 60) as u32;
+    let min = (total_mins % 60) as u32;
+    let ampm = if h24 < 12 { "AM" } else { "PM" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h12}:{min:02} {ampm}")
+}
+
+fn month_abbr(month: u32) -> &'static str {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    MONTHS.get(month.saturating_sub(1) as usize).copied().unwrap_or("Jan")
+}
+
+fn history_bucket_and_label(played_at: u64, now_secs: u64, offset_secs: i64) -> (HistoryDayBucket, String) {
+    if played_at == 0 {
+        return (HistoryDayBucket::Earlier, "Earlier".to_owned());
+    }
+    let now_local = now_secs as i64 + offset_secs;
+    let played_local = played_at as i64 + offset_secs;
+    let today_day = now_local.div_euclid(86400);
+    let played_day = played_local.div_euclid(86400);
+    let day_diff = today_day - played_day;
+    let clock = format_clock_12h(played_local.rem_euclid(86400));
+
+    let (now_year, _, _) = civil_from_days(today_day);
+    let (year, month, day) = civil_from_days(played_day);
+
+    if day_diff <= 0 {
+        let elapsed = now_secs.saturating_sub(played_at);
+        let label = if elapsed < 60 {
+            "Just now".to_owned()
+        } else if elapsed < 3600 {
+            format!("{}m ago", elapsed / 60)
+        } else {
+            format!("Today · {clock}")
+        };
+        (HistoryDayBucket::Today, label)
+    } else if day_diff == 1 {
+        (HistoryDayBucket::Yesterday, format!("Yesterday · {clock}"))
+    } else if day_diff <= 6 {
+        (HistoryDayBucket::ThisWeek, format!("{} {day} · {clock}", month_abbr(month)))
+    } else if year == now_year {
+        (HistoryDayBucket::Older, format!("{} {day} · {clock}", month_abbr(month)))
+    } else {
+        (HistoryDayBucket::Older, format!("{} {day}, {year}", month_abbr(month)))
+    }
+}
+
+fn history_matches(item: &Item, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    item.title.to_lowercase().contains(needle)
+        || item.subtitle.to_lowercase().contains(needle)
+        || item.extra.to_lowercase().contains(needle)
+}
+
+fn history_action_pill(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    symbol: &str,
+    text: &str,
+    icon_col: Color32,
+    text_col: Color32,
+    fill_base: Color32,
+) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let hov = hover_of(ui, &resp);
+    ui.painter().rect_filled(rect, 16.0, fill_base.lerp_to_gamma(veil(0.14), hov));
+    ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0_f32, veil(0.10 + 0.08 * hov)), StrokeKind::Inside);
+    ui.painter().text(pos2(rect.left() + 15.0, rect.center().y), Align2::CENTER_CENTER, symbol, glyph(13.5), icon_col);
+    label(ui, pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, text, medium(12.5), text_col, rect.width() - 34.0);
+    describe(&resp, text);
+    resp
+}
+
+fn history_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
+    let width = ui.available_width();
+    let is_light = saved.theme_mode == ThemeMode::Light;
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    let pal_color = saved.theme_palette.color();
+
+    let mode_id = Id::new("history-view-mode");
+    let mode: usize = ui.data(|d| d.get_temp(mode_id)).unwrap_or(0); // 0 = Timeline, 1 = Recent tracks
+    let filter_id = Id::new("history-search-filter");
+    let mut filter_text: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
+
+    let needle = filter_text.trim().to_lowercase();
+    let has_any = !saved.recent.is_empty() || !saved.listen_history.is_empty();
+
+    let filtered_recent: Vec<&Item> = saved
+        .recent
+        .iter()
+        .filter(|item| history_matches(item, &needle))
+        .collect();
+
+    // 1. Header Row
+    let (head_rect, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
+    ui.painter().text(
+        pos2(head_rect.left() + 14.0, head_rect.top() + 18.0),
+        Align2::CENTER_CENTER,
+        icon::CLOCK_COUNTER_CLOCKWISE,
+        glyph(24.0),
+        pal_color,
+    );
+    label(
+        ui,
+        pos2(head_rect.left() + 36.0, head_rect.top() + 18.0),
+        Align2::LEFT_CENTER,
+        "Listening history",
+        bold(28.0),
+        t_color,
+        (width - 420.0).max(160.0),
+    );
+    let sub = if saved.history_enabled {
+        format!(
+            "{} unique tracks · {} logged plays stored locally",
+            saved.recent.len(),
+            saved.listen_history.len()
+        )
+    } else {
+        format!(
+            "History tracking paused · {} unique tracks kept on this device",
+            saved.recent.len()
+        )
+    };
+    label(
+        ui,
+        pos2(head_rect.left() + 2.0, head_rect.bottom() - 8.0),
+        Align2::LEFT_CENTER,
+        &sub,
+        sans(12.5),
+        if saved.history_enabled { m_color } else { Color32::from_rgb(245, 158, 11) },
+        (width - 400.0).max(180.0),
+    );
+
+    // Header right actions (right-to-left)
+    let mut rx = head_rect.right();
+    let btn_y = head_rect.top() + 2.0;
+
+    if has_any {
+        let clear_w = 122.0;
+        let clear_rect = Rect::from_min_size(pos2(rx - clear_w, btn_y), vec2(clear_w, 32.0));
+        if history_action_pill(
+            ui,
+            clear_rect,
+            Id::new("hist-clear-btn"),
+            icon::TRASH,
+            "Clear history",
+            Color32::from_rgb(248, 113, 113),
+            t_color,
+            veil(0.05),
+        )
+        .clicked()
+        {
+            cx.out.push(Action::ClearHistory);
+        }
+        rx -= clear_w + 8.0;
+    }
+
+    if !filtered_recent.is_empty() {
+        let save_w = 136.0;
+        let save_rect = Rect::from_min_size(pos2(rx - save_w, btn_y), vec2(save_w, 32.0));
+        if history_action_pill(
+            ui,
+            save_rect,
+            Id::new("hist-save-pl-btn"),
+            icon::PLAYLIST,
+            "Save playlist",
+            pal_color,
+            t_color,
+            veil(0.05),
+        )
+        .clicked()
+        {
+            let songs: Vec<Item> = filtered_recent.iter().map(|it| (*it).clone()).collect();
+            cx.out.push(Action::PromptCreatePlaylistWithSongs(songs));
+        }
+        rx -= save_w + 8.0;
+    }
+
+    let rec_w = if saved.history_enabled { 114.0 } else { 102.0 };
+    let rec_rect = Rect::from_min_size(pos2(rx - rec_w, btn_y), vec2(rec_w, 32.0));
+    let (rec_icon, rec_text, rec_col) = if saved.history_enabled {
+        (icon::PAUSE, "Recording", Color32::from_rgb(16, 185, 129))
+    } else {
+        (icon::PLAY, "Paused", Color32::from_rgb(245, 158, 11))
+    };
+    if history_action_pill(
+        ui,
+        rec_rect,
+        Id::new("hist-toggle-rec"),
+        rec_icon,
+        rec_text,
+        rec_col,
+        t_color,
+        rec_col.gamma_multiply(0.12),
+    )
+    .clicked()
+    {
+        cx.out.push(Action::SetHistoryEnabled(!saved.history_enabled));
+    }
+
+    ui.add_space(14.0);
+
+    // 2. Toolbar Row: Mode Switcher (Timeline | Recent tracks) + Search Filter + Play All
+    let (tool_rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let mut tx = tool_rect.left();
+    let modes = [
+        (0usize, icon::CLOCK_COUNTER_CLOCKWISE, "Timeline", 104.0),
+        (1usize, icon::MUSIC_NOTE, "Recent tracks", 128.0),
+    ];
+    for (idx, sym, title, pill_w) in modes {
+        let active = mode == idx;
+        let pill_rect = Rect::from_min_size(pos2(tx, tool_rect.top()), vec2(pill_w, 32.0));
+        let resp = ui.interact(pill_rect, Id::new(("hist-mode-pill", idx)), Sense::click());
+        let hov = hover_of(ui, &resp);
+        if active {
+            ui.painter().rect_filled(pill_rect, 16.0, pal_color.gamma_multiply(0.18));
+            ui.painter().rect_stroke(pill_rect, 16.0, Stroke::new(1.0_f32, pal_color), StrokeKind::Inside);
+        } else {
+            ui.painter().rect_filled(pill_rect, 16.0, veil(0.04 + 0.04 * hov));
+            ui.painter().rect_stroke(pill_rect, 16.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+        }
+        ui.painter().text(
+            pos2(pill_rect.left() + 14.0, pill_rect.center().y),
+            Align2::CENTER_CENTER,
+            sym,
+            glyph(13.0),
+            if active { pal_color } else { m_color },
+        );
+        label(
+            ui,
+            pos2(pill_rect.left() + 27.0, pill_rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            if active { bold(12.5) } else { medium(12.5) },
+            if active || hov > 0.1 { t_color } else { m_color },
+            pill_w - 32.0,
+        );
+        if resp.clicked() {
+            ui.data_mut(|d| d.insert_temp(mode_id, idx));
+        }
+        tx += pill_w + 8.0;
+    }
+
+    let filter_w = (tool_rect.right() - tx - 118.0).clamp(160.0, 290.0);
+    let play_w = 96.0;
+    let play_rect = Rect::from_min_size(pos2(tool_rect.right() - play_w, tool_rect.top()), vec2(play_w, 32.0));
+    if !filtered_recent.is_empty() {
+        let p_resp = ui.interact(play_rect, Id::new("hist-play-all"), Sense::click());
+        let p_hov = hover_of(ui, &p_resp);
+        ui.painter().rect_filled(play_rect, 16.0, pal_color.lerp_to_gamma(Color32::WHITE, 0.14 * p_hov));
+        let ink = contrast_text_for(pal_color);
+        ui.painter().text(pos2(play_rect.left() + 18.0, play_rect.center().y), Align2::CENTER_CENTER, icon::PLAY, solid(13.0), ink);
+        label(ui, pos2(play_rect.left() + 31.0, play_rect.center().y), Align2::LEFT_CENTER, "Play all", bold(12.5), ink, play_w - 36.0);
+        if p_resp.clicked() {
+            let queue: Vec<Item> = filtered_recent.iter().map(|it| (*it).clone()).collect();
+            cx.out.push(Action::Play(queue, 0));
+        }
+    }
+
+    let search_rect = Rect::from_min_size(
+        pos2(play_rect.left() - filter_w - 10.0, tool_rect.top()),
+        vec2(filter_w, 32.0),
+    );
+    ui.painter().rect_filled(search_rect, 16.0, veil(0.05));
+    ui.painter().rect_stroke(search_rect, 16.0, Stroke::new(1.0_f32, veil(0.09)), StrokeKind::Inside);
+    ui.painter().text(
+        pos2(search_rect.left() + 15.0, search_rect.center().y),
+        Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        glyph(13.5),
+        m_color,
+    );
+    let inner_search = Rect::from_min_max(
+        pos2(search_rect.left() + 28.0, search_rect.top() + 3.0),
+        pos2(search_rect.right() - if filter_text.is_empty() { 10.0 } else { 28.0 }, search_rect.bottom() - 3.0),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(inner_search), |ui| {
+        let te = egui::TextEdit::singleline(&mut filter_text)
+            .frame(false)
+            .font(sans(12.5))
+            .text_color(t_color)
+            .hint_text(RichText::new("Filter song, artist, album...").color(FAINT))
+            .desired_width(inner_search.width());
+        if ui.add(te).changed() {
+            ui.data_mut(|d| d.insert_temp(filter_id, filter_text.clone()));
+        }
+    });
+    if !filter_text.is_empty() {
+        let clr_rect = Rect::from_center_size(pos2(search_rect.right() - 14.0, search_rect.center().y), Vec2::splat(22.0));
+        let clr_resp = icon_button(ui, clr_rect, Id::new("hist-clr-filter"), icon::X, glyph(12.0), m_color, "Clear filter");
+        if clr_resp.clicked() {
+            ui.data_mut(|d| d.insert_temp(filter_id, String::new()));
+        }
+    }
+
+    ui.add_space(16.0);
+
+    if !has_any {
+        message(
+            ui,
+            icon::CLOCK_COUNTER_CLOCKWISE,
+            "No listening history yet",
+            "Songs you play appear here with timestamps so you can always pick up where you left off.",
+        );
+        return;
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let offset_secs = local_utc_offset_secs();
+
+    if mode == 0 {
+        let entries: Vec<(usize, &HistoryEntry, HistoryDayBucket, String)> = saved
+            .listen_history
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| history_matches(&entry.item, &needle))
+            .map(|(orig_idx, entry)| {
+                let (bucket, ts_label) = history_bucket_and_label(entry.played_at, now_secs, offset_secs);
+                (orig_idx, entry, bucket, ts_label)
+            })
+            .collect();
+
+        if entries.is_empty() {
+            message(
+                ui,
+                icon::MAGNIFYING_GLASS,
+                &format!("Nothing found for \"{}\"", filter_text.trim()),
+                "Try another song title, artist, or clear the search box.",
+            );
+            return;
+        }
+
+        let visible_items: Vec<Item> = entries.iter().map(|(_, entry, _, _)| entry.item.clone()).collect();
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            let bucket = entries[idx].2;
+            let mut end = idx + 1;
+            while end < entries.len() && entries[end].2 == bucket {
+                end += 1;
+            }
+            let group_count = end - idx;
+            let (sec_rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+            let sec_text = format!("{} · {}", bucket.title(), group_count);
+            label(ui, pos2(sec_rect.left() + 6.0, sec_rect.center().y), Align2::LEFT_CENTER, &sec_text, bold(11.5), FAINT, 240.0);
+            ui.painter().hline(
+                sec_rect.left() + 180.0..=sec_rect.right(),
+                sec_rect.center().y,
+                Stroke::new(1.0_f32, veil(0.06)),
+            );
+            ui.add_space(4.0);
+
+            for pos in idx..end {
+                let (orig_idx, entry, _, ref ts_label) = entries[pos];
+                ui.push_id(("hist-tl", orig_idx, entry.played_at), |ui| {
+                    track_row_with_meta(
+                        ui,
+                        cx,
+                        &visible_items,
+                        pos,
+                        None,
+                        Some((Some(ts_label.as_str()), Action::RemoveHistoryEntry(orig_idx))),
+                    );
+                });
+            }
+            ui.add_space(12.0);
+            idx = end;
+        }
+    } else {
+        if filtered_recent.is_empty() {
+            message(
+                ui,
+                icon::MAGNIFYING_GLASS,
+                &format!("Nothing found for \"{}\"", filter_text.trim()),
+                "Try another song title, artist, or clear the search box.",
+            );
+            return;
+        }
+
+        let visible_items: Vec<Item> = filtered_recent.iter().map(|it| (*it).clone()).collect();
+        for (pos, item) in visible_items.iter().enumerate() {
+            let last_ts = saved
+                .listen_history
+                .iter()
+                .find(|entry| entry.item.video_id == item.video_id && entry.played_at > 0)
+                .map(|entry| history_bucket_and_label(entry.played_at, now_secs, offset_secs).1);
+            ui.push_id(("hist-rec", &item.video_id), |ui| {
+                track_row_with_meta(
+                    ui,
+                    cx,
+                    &visible_items,
+                    pos,
+                    None,
+                    Some((last_ts.as_deref(), Action::RemoveRecentSong(item.video_id.clone()))),
+                );
+            });
+        }
+    }
+}
+
 fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
     let count = if pl.songs.len() == 1 {
         "1 song".to_owned()
@@ -3665,6 +4195,25 @@ fn home_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, home_load
         }
     }
     ui.add_space(22.0);
+
+    if (active_filter.is_empty() || active_filter.eq_ignore_ascii_case("All")) && !saved.recent.is_empty() {
+        let (cards_count, card_w) = columns(width, CARD_MIN, CARD_GAP);
+        let shown = saved.recent.len().min(cards_count.max(1));
+        if shown > 0 {
+            let (head_row, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+            label(ui, head_row.left_center(), Align2::LEFT_CENTER, "Jump back in", bold(20.0), t_color, width - 120.0);
+            if text_button(ui, head_row.right_center(), ui.id().with("home-recent-all"), "See all").clicked() {
+                cx.out.push(Action::Go(Route::Recent));
+            }
+            ui.add_space(12.0);
+            let cell = vec2(card_w, card_w + CARD_TEXT);
+            let recent_slice = &saved.recent[..shown];
+            grid(ui, shown, cards_count.max(1), cell, vec2(CARD_GAP, 14.0), |ui, index, rect| {
+                card(ui, cx, recent_slice, index, rect, ui.id().with(("home-recent", index)));
+            });
+            ui.add_space(28.0);
+        }
+    }
 
     page(ui, cx, home_load, &saved.pinned, None);
 }
@@ -4186,7 +4735,26 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
             let liked_sub = format!("{} songs", saved.liked.len());
             all_cards.push(("On Repeat", liked_sub, String::new(), Color32::from_rgb(45, 24, 34), None));
 
-            // 2. Custom Playlists
+            // 2. "Recently Played" (Listening History)
+            let recent_sub = if saved.recent.is_empty() {
+                "No tracks yet".to_owned()
+            } else {
+                format!("{} tracks", saved.recent.len())
+            };
+            let recent_cover = saved
+                .recent
+                .first()
+                .map(|s| saved.covers.of(s).to_string())
+                .filter(|c| !c.is_empty());
+            all_cards.push((
+                "Recently Played",
+                recent_sub,
+                String::new(),
+                Color32::from_rgb(24, 34, 48),
+                recent_cover,
+            ));
+
+            // 3. Custom Playlists
             for pl in &saved.playlists {
                 let sub = format!("{} songs", pl.songs.len());
                 let cover = pl.songs.first().map(|s| saved.covers.of(s).to_string());
@@ -4217,6 +4785,9 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
                 } else if i == 0 {
                     // "On Repeat" glowing repeat icon
                     ui.painter().text(img_rect.center(), Align2::CENTER_CENTER, icon::ARROWS_CLOCKWISE, glyph(44.0), Color32::from_rgb(244, 63, 94));
+                } else if i == 1 {
+                    // "Recently Played" history clock icon
+                    ui.painter().text(img_rect.center(), Align2::CENTER_CENTER, icon::CLOCK_COUNTER_CLOCKWISE, glyph(42.0), pal_color);
                 } else {
                     ui.painter().text(img_rect.center(), Align2::CENTER_CENTER, icon::LIST, glyph(36.0), pal_color);
                 }
@@ -4236,6 +4807,8 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
                     if i == 0 {
                         // Switch to Songs filter to view or play liked songs
                         ui.data_mut(|d| d.insert_temp(filter_id, 4usize));
+                    } else if i == 1 {
+                        cx.out.push(Action::Go(Route::Recent));
                     } else {
                         cx.out.push(Action::Go(Route::CustomPlaylist(pl_id.clone())));
                     }
@@ -4537,18 +5110,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                 Route::Liked => {
                     library_page_view(ui, &mut cx, saved);
                 }
-                Route::Recent => {
-                    let empty = ["Nothing played yet", "Tracks you listen to are remembered here."];
-                    local(
-                        ui,
-                        &mut cx,
-                        "Recently played",
-                        icon::CLOCK_COUNTER_CLOCKWISE,
-                        &saved.recent,
-                        empty,
-                        true,
-                    );
-                }
+                Route::Recent => history_view(ui, &mut cx, saved),
                 Route::CustomPlaylist(id) => {
                     if let Some(pl) = saved.playlists.iter().find(|p| &p.id == id) {
                         custom_playlist_page(ui, &mut cx, pl);
@@ -8564,7 +9126,8 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     ui.painter().vline(area.right() - 0.5, area.y_range(), Stroke::new(1.0_f32, veil(if is_light { 0.12 } else { 0.06 })));
 
     let is_search = matches!(app.route(), Route::Search(_));
-    let is_library = matches!(app.route(), Route::Liked | Route::Recent);
+    let is_library = matches!(app.route(), Route::Liked);
+    let is_history = matches!(app.route(), Route::Recent);
     let is_settings = matches!(app.route(), Route::Settings(_));
 
     if anim_w < 110.0 {
@@ -8582,10 +9145,11 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
         }
 
         // 2. Docked Navigation Icons Column
-        let links: [(&str, &str, Route, bool); 5] = [
+        let links: [(&str, &str, Route, bool); 6] = [
             (icon::HOUSE, "Home", Route::Home, *app.route() == Route::Home),
             (icon::MAGNIFYING_GLASS, "Search", Route::Search(String::new()), is_search),
             (icon::BOOKMARK_SIMPLE, "Library", Route::Liked, is_library),
+            (icon::CLOCK_COUNTER_CLOCKWISE, "History", Route::Recent, is_history),
             (icon::CHART_BAR, "Stats", Route::Stats, *app.route() == Route::Stats),
             (icon::GEAR_SIX, "Settings", Route::Settings(SettingsTab::General), is_settings),
         ];
@@ -8646,16 +9210,18 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     let content_rect = Rect::from_min_max(pos2(brand.left() + 18.0, brand.top() + 8.0), pos2(col_btn_rect.left() - 8.0, brand.bottom() - 8.0));
     paint_sidebar_brand(ui, content_rect, app.saved.sidebar_brand, t_color, pal_color, m_color, is_playing, is_light, bg_cutout);
 
-    // Navigation Tabs (Image 1): Home, Search, Library, Stats, Settings
+    // Navigation Tabs (Image 1): Home, Search, Library, History, Stats, Settings
     let count = |items: &[Item]| if items.is_empty() { String::new() } else { items.len().to_string() };
     let is_search = matches!(app.route(), Route::Search(_));
-    let is_library = matches!(app.route(), Route::Liked | Route::Recent);
+    let is_library = matches!(app.route(), Route::Liked);
+    let is_history = matches!(app.route(), Route::Recent);
     let is_settings = matches!(app.route(), Route::Settings(_));
 
     let links = [
         (icon::HOUSE, "Home", Route::Home, String::new(), *app.route() == Route::Home),
         (icon::MAGNIFYING_GLASS, "Search", Route::Search(String::new()), String::new(), is_search),
         (icon::BOOKMARK_SIMPLE, "Library", Route::Liked, count(&app.saved.liked), is_library),
+        (icon::CLOCK_COUNTER_CLOCKWISE, "History", Route::Recent, count(&app.saved.recent), is_history),
         (icon::CHART_BAR, "Stats", Route::Stats, if app.saved.stats_total_plays > 0 { app.saved.stats_total_plays.to_string() } else { String::new() }, *app.route() == Route::Stats),
         (icon::GEAR_SIX, "Settings", Route::Settings(SettingsTab::General), String::new(), is_settings),
     ];
@@ -10770,10 +11336,10 @@ fn create_playlist_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Acti
                 ui.add_space(8.0);
                 ui.label(RichText::new("New Playlist").font(bold(17.5)).color(TEXT));
                 ui.add_space(4.0);
-                if let Some(ref target) = app.playlist_add_target {
-                    paragraph(ui, &format!("Adding track '{}' to your new playlist.", target.title), sans(12.0), MUTED, 2);
-                } else {
-                    paragraph(ui, "Create a custom playlist in your library to organize and play your favorite songs.", sans(12.0), MUTED, 2);
+                match app.playlist_add_songs.len() {
+                    0 => paragraph(ui, "Create a custom playlist in your library to organize and play your favorite songs.", sans(12.0), MUTED, 2),
+                    1 => paragraph(ui, &format!("Adding track '{}' to your new playlist.", app.playlist_add_songs[0].title), sans(12.0), MUTED, 2),
+                    n => paragraph(ui, &format!("Saving {} tracks into your new playlist.", n), sans(12.0), MUTED, 2),
                 }
             });
 
@@ -12436,5 +13002,37 @@ mod tests {
         assert_eq!(calc_scale(0.70, 0.80), 0.70);
         assert_eq!(calc_scale(1.60, 1.50), 1.80);
         assert_eq!(calc_scale(1.20, 1.10), 1.32);
+    }
+
+    #[test]
+    fn test_history_date_bucketing_and_civil_conversion() {
+        let (y, m, d) = civil_from_days(days_from_civil(2026, 12, 1));
+        assert_eq!((y, m, d), (2026, 12, 1));
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+
+        let now = (days_from_civil(2026, 12, 1) * 86400 + 15 * 3600) as u64;
+        assert_eq!(
+            history_bucket_and_label(0, now, 0),
+            (HistoryDayBucket::Earlier, "Earlier".to_owned())
+        );
+        assert_eq!(
+            history_bucket_and_label(now - 30, now, 0),
+            (HistoryDayBucket::Today, "Just now".to_owned())
+        );
+        assert_eq!(
+            history_bucket_and_label(now - 900, now, 0),
+            (HistoryDayBucket::Today, "15m ago".to_owned())
+        );
+        let (b_yday, lbl_yday) = history_bucket_and_label(now - 86400, now, 0);
+        assert_eq!(b_yday, HistoryDayBucket::Yesterday);
+        assert!(lbl_yday.starts_with("Yesterday · 3:00 PM"));
+
+        let (b_week, lbl_week) = history_bucket_and_label(now - 3 * 86400, now, 0);
+        assert_eq!(b_week, HistoryDayBucket::ThisWeek);
+        assert!(lbl_week.contains("Nov 28"));
+
+        let (b_older, lbl_older) = history_bucket_and_label(now - 10 * 86400, now, 0);
+        assert_eq!(b_older, HistoryDayBucket::Older);
+        assert!(lbl_older.contains("Nov 21"));
     }
 }

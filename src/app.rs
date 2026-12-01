@@ -19,6 +19,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RECENT_LIMIT: usize = 100;
+const HISTORY_LOG_LIMIT: usize = 500;
+const HISTORY_REPLAY_DEBOUNCE_SECS: u64 = 30;
 const CACHED_PAGES: usize = 6;
 const PAGES_KEPT_ON_TRIM: usize = 3;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -943,6 +945,12 @@ impl Default for SidebarBrandStyle {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub item: Item,
+    pub played_at: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
@@ -950,6 +958,8 @@ pub struct Saved {
     pub liked: Vec<Item>,
     pub signed_out_liked: Option<Vec<Item>>,
     pub recent: Vec<Item>,
+    #[serde(default)]
+    pub listen_history: Vec<HistoryEntry>,
     pub pinned: Vec<Item>,
     pub visitor: String,
     pub queue_open: bool,
@@ -1331,6 +1341,7 @@ impl Default for Saved {
             liked: Vec::new(),
             signed_out_liked: None,
             recent: Vec::new(),
+            listen_history: Vec::new(),
             pinned: Vec::new(),
             visitor: String::new(),
             queue_open: true,
@@ -1472,6 +1483,54 @@ impl Saved {
             self.liked = liked;
         }
     }
+
+    pub fn record_play(&mut self, item: Item, now_secs: u64) {
+        if !self.history_enabled || !item.is_song() {
+            return;
+        }
+        self.recent.retain(|recent| recent.video_id != item.video_id);
+        self.recent.insert(0, item.clone());
+        self.recent.truncate(RECENT_LIMIT);
+
+        let same_recent = self.listen_history.first().is_some_and(|top| {
+            top.item.video_id == item.video_id
+                && now_secs >= top.played_at
+                && now_secs - top.played_at < HISTORY_REPLAY_DEBOUNCE_SECS
+        });
+        if same_recent {
+            if let Some(top) = self.listen_history.first_mut() {
+                top.item = item;
+                top.played_at = now_secs;
+            }
+        } else {
+            self.listen_history.insert(0, HistoryEntry { item, played_at: now_secs });
+            self.listen_history.truncate(HISTORY_LOG_LIMIT);
+        }
+    }
+
+    pub fn remove_history_entry(&mut self, index: usize) -> Option<Item> {
+        if index >= self.listen_history.len() {
+            return None;
+        }
+        let removed = self.listen_history.remove(index).item;
+        let still_logged = self.listen_history.iter().any(|entry| entry.item.video_id == removed.video_id);
+        if !still_logged {
+            self.recent.retain(|recent| recent.video_id != removed.video_id);
+        }
+        Some(removed)
+    }
+
+    pub fn remove_recent_song(&mut self, video_id: &str) -> Option<Item> {
+        let pos = self.recent.iter().position(|recent| recent.video_id == video_id);
+        let removed = pos.map(|i| self.recent.remove(i)).or_else(|| {
+            self.listen_history
+                .iter()
+                .find(|entry| entry.item.video_id == video_id)
+                .map(|entry| entry.item.clone())
+        });
+        self.listen_history.retain(|entry| entry.item.video_id != video_id);
+        removed
+    }
 }
 
 fn share_link(item: &Item) -> String {
@@ -1533,7 +1592,9 @@ pub enum Action {
     Expand(bool),
     ShowLyrics(bool),
     ClearHistory,
-    RestoreHistory(Vec<Item>),
+    RestoreHistory(Vec<Item>, Vec<HistoryEntry>),
+    RemoveHistoryEntry(usize),
+    RemoveRecentSong(String),
     ShowOnDiscord(bool),
     #[allow(dead_code)]
     DiscordHeadline(Headline),
@@ -1580,6 +1641,7 @@ pub enum Action {
     RemoveFromPlaylist(String, String),
     PromptCreatePlaylist,
     PromptCreatePlaylistWithSong(Item),
+    PromptCreatePlaylistWithSongs(Vec<Item>),
     CancelCreatePlaylist,
     DownloadSong(Item),
     SetMiniBackground(MiniBackground),
@@ -1794,7 +1856,7 @@ pub struct App {
     pub mini_queue_open: bool,
     pub new_playlist_name: String,
     pub creating_playlist: bool,
-    pub playlist_add_target: Option<Item>,
+    pub playlist_add_songs: Vec<Item>,
     pub download_queue: std::collections::VecDeque<Item>,
     pub download_active: Option<DownloadState>,
     pub sync: Option<crate::sync::SyncSession>,
@@ -1874,6 +1936,14 @@ impl App {
         }
         yt.act_as(saved.account.as_ref().map_or("", |account| &account.page));
         saved.current = saved.current.filter(|current| *current < saved.queue.len());
+        if saved.listen_history.is_empty() && !saved.recent.is_empty() {
+            saved.listen_history = saved
+                .recent
+                .iter()
+                .cloned()
+                .map(|item| HistoryEntry { item, played_at: 0 })
+                .collect();
+        }
         let ctx = cc.egui_ctx.clone();
         let mut player = Player::new(yt.clone(), {
             let ctx = ctx.clone();
@@ -1973,7 +2043,7 @@ impl App {
             mini_queue_open: false,
             new_playlist_name: String::new(),
             creating_playlist: false,
-            playlist_add_target: None,
+            playlist_add_songs: Vec::new(),
             download_queue: std::collections::VecDeque::new(),
             download_active: None,
             sync: {
@@ -2508,10 +2578,14 @@ impl App {
         if self.hidden_in_tray && self.saved.song_notifications {
             crate::tray::notify_song(&item.title, &item.subtitle);
         }
-        self.record_stat_play(&item);
-        self.saved.recent.retain(|recent| recent.video_id != item.video_id);
-        self.saved.recent.insert(0, item);
-        self.saved.recent.truncate(RECENT_LIMIT);
+        if self.saved.history_enabled {
+            self.record_stat_play(&item);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.saved.record_play(item, now);
+        }
     }
 
     pub fn record_stat_play(&mut self, item: &Item) {
@@ -3492,12 +3566,25 @@ impl App {
                 }
             }
             Action::ClearHistory => {
-                let undo = Action::RestoreHistory(std::mem::take(&mut self.saved.recent));
+                let prev_recent = std::mem::take(&mut self.saved.recent);
+                let prev_log = std::mem::take(&mut self.saved.listen_history);
+                let undo = Action::RestoreHistory(prev_recent, prev_log);
                 self.offer("History cleared", Some(("Undo", undo)), NOTICE_TIME);
             }
-            Action::RestoreHistory(recent) => {
+            Action::RestoreHistory(recent, listen_history) => {
                 self.saved.recent = recent;
+                self.saved.listen_history = listen_history;
                 self.notice = None;
+            }
+            Action::RemoveHistoryEntry(index) => {
+                if let Some(removed) = self.saved.remove_history_entry(index) {
+                    self.notify(format!("Removed '{}' from history", removed.title));
+                }
+            }
+            Action::RemoveRecentSong(video_id) => {
+                if let Some(removed) = self.saved.remove_recent_song(&video_id) {
+                    self.notify(format!("Removed '{}' from history", removed.title));
+                }
             }
             Action::ShowOnDiscord(shown) => {
                 self.saved.discord = shown;
@@ -3703,16 +3790,16 @@ impl App {
                 let name = name.trim();
                 if !name.is_empty() {
                     let id = format!("pl-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis());
-                    let (songs, notice_msg) = if let Some(target) = self.playlist_add_target.take() {
-                        let msg = format!("Created playlist '{}' with '{}'", name, target.title);
-                        (vec![target], msg)
-                    } else {
-                        (Vec::new(), format!("Created playlist '{}'", name))
+                    let seed = std::mem::take(&mut self.playlist_add_songs);
+                    let notice_msg = match seed.len() {
+                        0 => format!("Created playlist '{}'", name),
+                        1 => format!("Created playlist '{}' with '{}'", name, seed[0].title),
+                        n => format!("Created playlist '{}' with {} songs", name, n),
                     };
                     self.saved.playlists.push(CustomPlaylist {
                         id: id.clone(),
                         name: name.to_string(),
-                        songs,
+                        songs: seed,
                     });
                     self.creating_playlist = false;
                     self.new_playlist_name.clear();
@@ -3755,17 +3842,22 @@ impl App {
             Action::PromptCreatePlaylist => {
                 self.creating_playlist = true;
                 self.new_playlist_name.clear();
-                self.playlist_add_target = None;
+                self.playlist_add_songs.clear();
             }
             Action::PromptCreatePlaylistWithSong(item) => {
                 self.creating_playlist = true;
                 self.new_playlist_name.clear();
-                self.playlist_add_target = Some(item);
+                self.playlist_add_songs = vec![item];
+            }
+            Action::PromptCreatePlaylistWithSongs(items) => {
+                self.creating_playlist = true;
+                self.new_playlist_name.clear();
+                self.playlist_add_songs = items;
             }
             Action::CancelCreatePlaylist => {
                 self.creating_playlist = false;
                 self.new_playlist_name.clear();
-                self.playlist_add_target = None;
+                self.playlist_add_songs.clear();
             }
             Action::DownloadSong(item) => {
                 let already_queued = self.download_active.as_ref().map_or(false, |a| a.video_id == item.video_id)
@@ -4040,6 +4132,11 @@ impl App {
             }
             Action::SetHistoryEnabled(val) => {
                 self.saved.history_enabled = val;
+                self.notify(if val {
+                    "Playback history & stats resumed"
+                } else {
+                    "Playback history & stats paused"
+                });
             }
             Action::SetHomeFilter(filter) => {
                 self.saved.home_filter = filter;
@@ -4820,7 +4917,7 @@ impl eframe::App for App {
         }
 
         let item = self.saved.current.and_then(|current| self.saved.queue.get(current));
-        let playing = item.is_some() && !self.player.paused();
+        let playing = item.is_some() && !self.player.paused() && self.saved.history_enabled;
         if playing {
             let now = std::time::Instant::now();
             if let Some(prev) = self.last_listen_tick {
@@ -5402,5 +5499,63 @@ mod tests {
         assert_eq!(GameHudVariant::CompactPill.base_size(true), (320.0, 240.0));
         assert_eq!(GameHudVariant::MiniTicker.base_size(false), (280.0, 44.0));
         assert_eq!(GameHudVariant::GlassmorphismHud.base_size(false), (360.0, 136.0));
+    }
+
+    #[test]
+    fn test_listen_history_recording_and_removal() {
+        let mut saved = Saved::default();
+        let make_song = |id: &str, title: &str| Item {
+            video_id: id.into(),
+            title: title.into(),
+            subtitle: "Artist".into(),
+            ..Item::default()
+        };
+
+        let s1 = make_song("vid_a", "Song A");
+        let s2 = make_song("vid_b", "Song B");
+
+        saved.record_play(s1.clone(), 1_000);
+        assert_eq!(saved.recent.len(), 1);
+        assert_eq!(saved.listen_history.len(), 1);
+        assert_eq!(saved.listen_history[0].played_at, 1_000);
+
+        // Replaying the same song within the 30s debounce window updates timestamp instead of duplicating
+        saved.record_play(s1.clone(), 1_015);
+        assert_eq!(saved.listen_history.len(), 1);
+        assert_eq!(saved.listen_history[0].played_at, 1_015);
+
+        // Playing another song adds to both lists at index 0
+        saved.record_play(s2.clone(), 1_040);
+        assert_eq!(saved.recent.len(), 2);
+        assert_eq!(saved.recent[0].video_id, "vid_b");
+        assert_eq!(saved.listen_history.len(), 2);
+        assert_eq!(saved.listen_history[0].item.video_id, "vid_b");
+
+        // Replaying Song A after debounce adds a new timeline entry while deduplicating `recent`
+        saved.record_play(s1.clone(), 1_100);
+        assert_eq!(saved.recent.len(), 2);
+        assert_eq!(saved.recent[0].video_id, "vid_a");
+        assert_eq!(saved.listen_history.len(), 3);
+        assert_eq!(saved.listen_history[0].item.video_id, "vid_a");
+
+        // Pausing history stops recording
+        saved.history_enabled = false;
+        saved.record_play(make_song("vid_c", "Song C"), 1_200);
+        assert_eq!(saved.recent.len(), 2);
+        assert_eq!(saved.listen_history.len(), 3);
+
+        // Removing one timeline occurrence of Song A keeps Song A in `recent` until no timeline entry remains
+        assert!(saved.remove_history_entry(0).is_some());
+        assert_eq!(saved.listen_history.len(), 2);
+        assert!(saved.recent.iter().any(|s| s.video_id == "vid_a"));
+
+        // Removing the remaining entry of Song A also clears it from `recent`
+        assert!(saved.remove_history_entry(1).is_some());
+        assert!(!saved.recent.iter().any(|s| s.video_id == "vid_a"));
+
+        // Removing by song removes remaining Song B everywhere
+        assert!(saved.remove_recent_song("vid_b").is_some());
+        assert!(saved.recent.is_empty());
+        assert!(saved.listen_history.is_empty());
     }
 }
