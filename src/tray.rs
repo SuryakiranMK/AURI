@@ -73,7 +73,7 @@ mod implementation {
         IS_PLAYING.store(playing, Ordering::Relaxed);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_playing() -> bool {
         IS_PLAYING.load(Ordering::Relaxed)
     }

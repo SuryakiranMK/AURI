@@ -22,10 +22,6 @@ pub fn get_cache_limit_bytes() -> u64 {
     CACHE_LIMIT_BYTES.load(Ordering::Relaxed)
 }
 
-#[allow(dead_code)]
-pub fn get_cache_limit_mb() -> u32 {
-    (CACHE_LIMIT_BYTES.load(Ordering::Relaxed) / (1024 * 1024)) as u32
-}
 
 pub fn get_cache_dir() -> PathBuf {
     #[cfg(windows)]

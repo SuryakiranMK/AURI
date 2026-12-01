@@ -37,6 +37,7 @@ const LYRICS_VERSION: &str = "7.21.50";
 const LYRICS_CLIENT_ID: &str = "21";
 const LYRICS_UA: &str = "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip";
 const LRCLIB_API: &str = "https://lrclib.net/api/get";
+const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 const LRCLIB_UA: &str = concat!("AURI ", env!("CARGO_PKG_VERSION"), " (", env!("CARGO_PKG_REPOSITORY"), ")");
 const LRCLIB_WAIT: Duration = Duration::from_secs(6);
 const LRCLIB_SOURCE: &str = "Source: lrclib.net";
@@ -477,39 +478,139 @@ impl Client {
         Ok(parse_page(&self.music("next", body, &[])?).songs())
     }
 
-    pub fn lyrics(&self, song: &Item, seconds: u64) -> Result<Option<Lyrics>, String> {
+    /// Fetches lyrics with optional preference for LRCLIB over YouTube and Latin-script synced candidates.
+    pub fn lyrics_with_prefs(
+        &self,
+        song: &Item,
+        seconds: u64,
+        force_lrclib: bool,
+        prefer_latin: bool,
+    ) -> Result<Option<Lyrics>, String> {
+        if force_lrclib {
+            if let Some(found) = self.lrclib_lyrics(song, seconds, prefer_latin) {
+                return Ok(Some(found));
+            }
+            return self.youtube_lyrics(&song.video_id);
+        }
         let known = self.youtube_lyrics(&song.video_id);
-        if matches!(&known, Ok(Some(lyrics)) if lyrics.synced) {
+        if matches!(&known, Ok(Some(lyrics)) if lyrics.synced && (!prefer_latin || is_lyrics_latin(lyrics))) {
             return known;
         }
-        match self.lrclib_lyrics(song, seconds) {
+        match self.lrclib_lyrics(song, seconds, prefer_latin) {
             Some(found) if found.synced || !matches!(known, Ok(Some(_))) => Ok(Some(found)),
             _ => known,
         }
     }
 
-    fn lrclib_lyrics(&self, song: &Item, seconds: u64) -> Option<Lyrics> {
-        let seconds = match seconds {
-            0 => self.stream(&song.video_id).ok()?.duration_ms / 1000,
-            played => played,
+    fn lrclib_lyrics(&self, song: &Item, seconds: u64, prefer_latin: bool) -> Option<Lyrics> {
+        let mut seconds = if seconds > 0 {
+            seconds
+        } else {
+            parse_duration_secs(&song.duration).unwrap_or(0)
         };
-        let artist = match song.artists.first() {
-            Some((name, _)) => name,
-            None => song.subtitle.split(" • ").next()?,
-        };
-        let request = self
-            .agent
-            .get(LRCLIB_API)
-            .set("User-Agent", LRCLIB_UA)
-            .timeout(LRCLIB_WAIT)
-            .query("track_name", &song.title)
-            .query("artist_name", artist)
-            .query("duration", &seconds.to_string());
-        let found = request.clone().call().or_else(|refused| match refused {
-            ureq::Error::Status(500.., _) => request.call(),
-            other => Err(other),
-        });
-        lrclib_lyrics(&found.ok()?.into_json().ok()?)
+        if seconds == 0 {
+            seconds = self.stream(&song.video_id).ok().map_or(0, |s| s.duration_ms / 1000);
+        }
+        let raw_artist = song
+            .artists
+            .first()
+            .map(|(name, _)| name.as_str())
+            .or_else(|| {
+                song.subtitle
+                    .split(" • ")
+                    .map(str::trim)
+                    .find(|part| !part.is_empty() && !matches!(*part, "Video" | "Song" | "Single" | "Album" | "EP"))
+            })
+            .unwrap_or_default();
+        let (clean_name, _) = clean_title(&song.title);
+        let track_raw = if clean_name.is_empty() { song.title.as_str() } else { clean_name.as_str() };
+        let core_track = strip_title_decorators(track_raw);
+        let artist = clean_artist_name(raw_artist);
+
+        if seconds > 0 && !artist.is_empty() {
+            for title_cand in [track_raw, core_track].into_iter().filter(|t| !t.is_empty()) {
+                let request = self
+                    .agent
+                    .get(LRCLIB_API)
+                    .set("User-Agent", LRCLIB_UA)
+                    .timeout(LRCLIB_WAIT)
+                    .query("track_name", title_cand)
+                    .query("artist_name", artist)
+                    .query("duration", &seconds.to_string());
+                let exact = request.clone().call().or_else(|refused| match refused {
+                    ureq::Error::Status(500.., _) => request.call(),
+                    other => Err(other),
+                });
+                if let Some(parsed) = exact.ok().and_then(|r| r.into_json::<Value>().ok()).and_then(|v| lrclib_lyrics(&v))
+                {
+                    if parsed.synced && (!prefer_latin || is_lyrics_latin(&parsed)) {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+
+        let title_key = core_track.to_lowercase();
+        let artist_key = artist.to_lowercase();
+        let mut all_candidates: Vec<Value> = Vec::new();
+        let query_variants: [(&str, String, Option<&str>); 3] = [
+            ("track_name", track_raw.to_owned(), (!artist.is_empty()).then_some(artist)),
+            ("q", format!("{core_track} {artist}").trim().to_owned(), None),
+            ("q", core_track.to_owned(), None),
+        ];
+
+        for (param, value, artist_opt) in query_variants {
+            if value.is_empty() {
+                continue;
+            }
+            let mut req = self
+                .agent
+                .get(LRCLIB_SEARCH)
+                .set("User-Agent", LRCLIB_UA)
+                .timeout(LRCLIB_WAIT)
+                .query(param, &value);
+            if let Some(a) = artist_opt {
+                req = req.query("artist_name", a);
+            }
+            if let Some(list) = req
+                .call()
+                .ok()
+                .and_then(|r| r.into_json::<Value>().ok())
+                .and_then(|v| v.as_array().cloned())
+            {
+                all_candidates.extend(list);
+                let has_strong_sync = all_candidates.iter().any(|c| {
+                    c["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        && (!prefer_latin
+                            || c["syncedLyrics"].as_str().is_some_and(is_mostly_latin))
+                });
+                if has_strong_sync {
+                    break;
+                }
+            }
+        }
+
+        all_candidates
+            .iter()
+            .filter_map(|cand| {
+                let lyr = lrclib_lyrics(cand)?;
+                let cand_dur = cand["duration"].as_f64().unwrap_or(seconds as f64).round() as u64;
+                let diff = if seconds > 0 { cand_dur.abs_diff(seconds) } else { 0 };
+                let cand_track = cand["trackName"].as_str().unwrap_or_default().to_lowercase();
+                let cand_artist = cand["artistName"].as_str().unwrap_or_default().to_lowercase();
+                let track_mismatch = !title_key.is_empty() && !cand_track.contains(&title_key) && !title_key.contains(&cand_track);
+                let artist_mismatch = !artist_key.is_empty() && !cand_artist.contains(&artist_key) && !artist_key.contains(&cand_artist);
+                let latin_bonus = if prefer_latin && is_lyrics_latin(&lyr) { 0 } else if prefer_latin { 25 } else { 0 };
+                let dur_penalty = if diff > 35 { 5_000 + diff } else { diff };
+                let rank = (!lyr.synced as u64) * 100_000
+                    + (track_mismatch as u64) * 2_000
+                    + (artist_mismatch as u64) * 300
+                    + dur_penalty
+                    + latin_bonus;
+                Some((rank, lyr))
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, lyr)| lyr)
     }
 
     fn youtube_lyrics(&self, video_id: &str) -> Result<Option<Lyrics>, String> {
@@ -760,13 +861,14 @@ fn channels(response: &Value) -> Vec<Account> {
 
 fn timed_lyrics(response: &Value) -> Option<Lyrics> {
     let cues = find(response, "timedLyricsData")?.as_array()?;
-    let lines: Vec<(u64, String)> = cues
+    let mut lines: Vec<(u64, String)> = cues
         .iter()
         .filter_map(|cue| {
             let start = cue.pointer("/cueRange/startTimeMilliseconds")?.as_str()?.parse().ok()?;
             Some((start, cue["lyricLine"].as_str()?.to_owned()))
         })
         .collect();
+    lines.sort_by_key(|(start, _)| *start);
     let source = find(response, "sourceMessage").and_then(Value::as_str).unwrap_or_default();
     (!lines.is_empty()).then(|| Lyrics {
         lines,
@@ -775,17 +877,45 @@ fn timed_lyrics(response: &Value) -> Option<Lyrics> {
     })
 }
 
+fn parse_lrc_stamp(stamp: &str) -> Option<u64> {
+    let (minutes, rest) = stamp.split_once(':')?;
+    let minutes = minutes.trim().parse::<u64>().ok()?;
+    let secs = if let Some((s, frac)) = rest.trim().split_once(':') {
+        let base = s.parse::<u64>().ok()? as f64;
+        let frac_ms = format!("0.{frac}").parse::<f64>().ok()?;
+        base + frac_ms
+    } else {
+        rest.trim().parse::<f64>().ok()?
+    };
+    Some(minutes * 60_000 + (secs * 1000.0).round() as u64)
+}
+
 fn lrclib_lyrics(found: &Value) -> Option<Lyrics> {
-    let timed = found["syncedLyrics"].as_str().unwrap_or_default().lines().filter_map(|line| {
-        let (stamp, words) = line.strip_prefix('[')?.split_once(']')?;
-        let (minutes, seconds) = stamp.split_once(':')?;
-        let start = minutes.parse::<u64>().ok()? * 60_000 + (seconds.parse::<f64>().ok()? * 1000.0).round() as u64;
-        let words = Some(words.trim()).filter(|words| !words.is_empty());
-        Some((start, words.unwrap_or(LYRICS_PAUSE).to_owned()))
-    });
-    let mut lines: Vec<(u64, String)> = timed.collect();
+    let mut lines: Vec<(u64, String)> = Vec::new();
+    for raw in found["syncedLyrics"].as_str().unwrap_or_default().lines() {
+        let mut rest = raw.trim();
+        let mut stamps = Vec::new();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some((tag, rem)) = after_open.split_once(']') else { break };
+            let Some(ms) = parse_lrc_stamp(tag) else {
+                stamps.clear();
+                break;
+            };
+            stamps.push(ms);
+            rest = rem.trim_start();
+        }
+        if stamps.is_empty() {
+            continue;
+        }
+        let text = if rest.is_empty() { LYRICS_PAUSE } else { rest };
+        for start in stamps {
+            lines.push((start, text.to_owned()));
+        }
+    }
     let synced = !lines.is_empty();
-    if !synced {
+    if synced {
+        lines.sort_by_key(|(start, _)| *start);
+    } else {
         let plain = found["plainLyrics"].as_str().unwrap_or_default();
         lines = plain.lines().map(|line| (0, line.trim().to_owned())).collect();
     }
@@ -793,6 +923,319 @@ fn lrclib_lyrics(found: &Value) -> Option<Lyrics> {
         lines,
         synced,
         source: LRCLIB_SOURCE.to_owned(),
+    })
+}
+
+/// Parses a `m:ss` or `h:mm:ss` duration string into total seconds.
+pub fn parse_duration_secs(text: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut parts = 0usize;
+    for part in text.trim().split(':') {
+        total = total.checked_mul(60)?.checked_add(part.trim().parse::<u64>().ok()?)?;
+        parts += 1;
+    }
+    (parts >= 2).then_some(total)
+}
+
+fn strip_title_decorators(title: &str) -> &str {
+    let title = title.trim();
+    let cut = [" | ", " - From ", " - from ", " • "]
+        .into_iter()
+        .filter_map(|sep| title.find(sep))
+        .min();
+    cut.map_or(title, |idx| title[..idx].trim())
+}
+
+fn clean_artist_name(raw: &str) -> &str {
+    let first = raw.split([',', '&', '•']).next().unwrap_or(raw).trim();
+    first.strip_suffix("- Topic").or_else(|| first.strip_suffix("VEVO")).unwrap_or(first).trim()
+}
+
+/// Returns `true` when most alphabetic characters in `text` belong to the Latin script.
+pub fn is_mostly_latin(text: &str) -> bool {
+    let mut alpha = 0usize;
+    let mut latin = 0usize;
+    for ch in text.chars().filter(|c| c.is_alphabetic()) {
+        alpha += 1;
+        if ch.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&ch) {
+            latin += 1;
+        }
+    }
+    alpha == 0 || latin * 5 >= alpha * 4
+}
+
+fn is_lyrics_latin(lyrics: &Lyrics) -> bool {
+    let mut total = 0usize;
+    let mut latin = 0usize;
+    for (_, line) in lyrics.lines.iter().take(12) {
+        if line == LYRICS_PAUSE || line.is_empty() {
+            continue;
+        }
+        total += 1;
+        if is_mostly_latin(line) {
+            latin += 1;
+        }
+    }
+    total == 0 || latin * 2 >= total
+}
+
+/// Converts non-Latin scripts into readable phonetic English/Latin characters without translating meaning.
+pub fn romanize_line(text: &str) -> String {
+    if text.is_ascii() || is_mostly_latin(text) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(syllable) = romanize_hangul(ch) {
+            out.push_str(&syllable);
+            i += 1;
+        } else if is_kana(ch) {
+            let next = chars.get(i + 1).copied();
+            let (rom, step) = romanize_kana(ch, next);
+            if rom == "\u{0001}" {
+                // Small tsu (geminate following consonant)
+                if let Some((next_rom, _)) = next.map(|n| romanize_kana(n, chars.get(i + 2).copied())) {
+                    if let Some(first) = next_rom.chars().find(|c| c.is_ascii_alphabetic()) {
+                        out.push(first);
+                    }
+                }
+            } else {
+                out.push_str(&rom);
+            }
+            i += step;
+        } else if let Some((rom, step)) = try_romanize_indic(&chars, i) {
+            out.push_str(&rom);
+            i += step;
+        } else if let Some(rom) = romanize_cyrillic(ch) {
+            out.push_str(rom);
+            i += 1;
+        } else if let Some(rom) = romanize_arabic(ch) {
+            out.push_str(rom);
+            i += 1;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn romanize_hangul(ch: char) -> Option<String> {
+    let code = ch as u32;
+    if !(0xAC00..=0xD7A3).contains(&code) {
+        return None;
+    }
+    const INITIALS: [&str; 19] = [
+        "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h",
+    ];
+    const MEDIALS: [&str; 21] = [
+        "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi",
+        "yu", "eu", "ui", "i",
+    ];
+    const FINALS: [&str; 28] = [
+        "", "k", "k", "k", "n", "n", "n", "t", "l", "l", "l", "l", "l", "l", "l", "l", "m", "p", "p", "t",
+        "t", "ng", "t", "t", "k", "t", "p", "t",
+    ];
+    let s = (code - 0xAC00) as usize;
+    let l = s / 588;
+    let v = (s % 588) / 28;
+    let t = s % 28;
+    Some(format!("{}{}{}", INITIALS[l], MEDIALS[v], FINALS[t]))
+}
+
+fn is_kana(ch: char) -> bool {
+    ('\u{3040}'..='\u{30FF}').contains(&ch)
+}
+
+fn to_hiragana(ch: char) -> char {
+    let u = ch as u32;
+    if (0x30A1..=0x30F6).contains(&u) {
+        char::from_u32(u - 0x60).unwrap_or(ch)
+    } else {
+        ch
+    }
+}
+
+fn romanize_kana(ch: char, next: Option<char>) -> (String, usize) {
+    if ch == 'ー' {
+        return ("-".to_owned(), 1);
+    }
+    let h = to_hiragana(ch);
+    if h == 'っ' {
+        return ("\u{0001}".to_owned(), 1);
+    }
+    if let Some(n) = next.map(to_hiragana) {
+        let diag = match (h, n) {
+            ('き', 'ゃ') => Some("kya"), ('き', 'ゅ') => Some("kyu"), ('き', 'ょ') => Some("kyo"),
+            ('し', 'ゃ') => Some("sha"), ('し', 'ゅ') => Some("shu"), ('し', 'ょ') => Some("sho"),
+            ('ち', 'ゃ') => Some("cha"), ('ち', 'ゅ') => Some("chu"), ('ち', 'ょ') => Some("cho"),
+            ('に', 'ゃ') => Some("nya"), ('に', 'ゅ') => Some("nyu"), ('に', 'ょ') => Some("nyo"),
+            ('ひ', 'ゃ') => Some("hya"), ('ひ', 'ゅ') => Some("hyu"), ('ひ', 'ょ') => Some("hyo"),
+            ('み', 'ゃ') => Some("mya"), ('み', 'ゅ') => Some("myu"), ('み', 'ょ') => Some("myo"),
+            ('り', 'ゃ') => Some("rya"), ('り', 'ゅ') => Some("ryu"), ('り', 'ょ') => Some("ryo"),
+            ('ぎ', 'ゃ') => Some("gya"), ('ぎ', 'ゅ') => Some("gyu"), ('ぎ', 'ょ') => Some("gyo"),
+            ('じ', 'ゃ') => Some("ja"),  ('じ', 'ゅ') => Some("ju"),  ('じ', 'ょ') => Some("jo"),
+            ('び', 'ゃ') => Some("bya"), ('び', 'ゅ') => Some("byu"), ('び', 'ょ') => Some("byo"),
+            ('ぴ', 'ゃ') => Some("pya"), ('ぴ', 'ゅ') => Some("pyu"), ('ぴ', 'ょ') => Some("pyo"),
+            _ => None,
+        };
+        if let Some(d) = diag {
+            return (d.to_owned(), 2);
+        }
+    }
+    let single = match h {
+        'あ' | 'ぁ' => "a", 'い' | 'ぃ' => "i", 'う' | 'ぅ' => "u", 'え' | 'ぇ' => "e", 'お' | 'ぉ' => "o",
+        'か' => "ka", 'き' => "ki", 'く' => "ku", 'け' => "ke", 'こ' => "ko",
+        'さ' => "sa", 'し' => "shi", 'す' => "su", 'せ' => "se", 'そ' => "so",
+        'た' => "ta", 'ち' => "chi", 'つ' => "tsu", 'て' => "te", 'と' => "to",
+        'な' => "na", 'に' => "ni", 'ぬ' => "nu", 'ね' => "ne", 'の' => "no",
+        'は' => "ha", 'ひ' => "hi", 'ふ' => "fu", 'へ' => "he", 'ほ' => "ho",
+        'ま' => "ma", 'み' => "mi", 'む' => "mu", 'め' => "me", 'も' => "mo",
+        'や' | 'ゃ' => "ya", 'ゆ' | 'ゅ' => "yu", 'よ' | 'ょ' => "yo",
+        'ら' => "ra", 'り' => "ri", 'る' => "ru", 'れ' => "re", 'ろ' => "ro",
+        'わ' | 'ゎ' => "wa", 'を' => "wo", 'ん' => "n",
+        'が' => "ga", 'ぎ' => "gi", 'ぐ' => "gu", 'げ' => "ge", 'ご' => "go",
+        'ざ' => "za", 'じ' => "ji", 'ず' => "zu", 'ぜ' => "ze", 'ぞ' => "zo",
+        'だ' => "da", 'ぢ' => "ji", 'づ' => "zu", 'で' => "de", 'ど' => "do",
+        'ば' => "ba", 'び' => "bi", 'ぶ' => "bu", 'べ' => "be", 'ぼ' => "bo",
+        'ぱ' => "pa", 'ぴ' => "pi", 'ぷ' => "pu", 'ぺ' => "pe", 'ぽ' => "po",
+        '・' => " ", '　' => " ",
+        _ => "",
+    };
+    if single.is_empty() {
+        (ch.to_string(), 1)
+    } else {
+        (single.to_owned(), 1)
+    }
+}
+
+/// Maps all 8 major Indic Unicode blocks using their shared phonetic offset layout (U+0900..U+0D7F).
+fn try_romanize_indic(chars: &[char], idx: usize) -> Option<(String, usize)> {
+    let ch = chars[idx];
+    let code = ch as u32;
+    let base = match code {
+        0x0900..=0x097F => 0x0900, // Devanagari (Hindi/Marathi)
+        0x0980..=0x09FF => 0x0980, // Bengali
+        0x0A00..=0x0A7F => 0x0A00, // Gurmukhi (Punjabi)
+        0x0A80..=0x0AFF => 0x0A80, // Gujarati
+        0x0B80..=0x0BFF => 0x0B80, // Tamil
+        0x0C00..=0x0C7F => 0x0C00, // Telugu
+        0x0C80..=0x0CFF => 0x0C80, // Kannada
+        0x0D00..=0x0D7F => 0x0D00, // Malayalam
+        _ => return None,
+    };
+    let off = code - base;
+    let next = chars.get(idx + 1).copied();
+    let next_off = next.and_then(|n| (n as u32).checked_sub(base)).filter(|&o| o < 0x80);
+
+    // Anusvara / Visarga / Chandrabindu / Nukta
+    match off {
+        0x01..=0x02 => return Some(("n".to_owned(), 1)),
+        0x03 => return Some(("h".to_owned(), 1)),
+        0x3C => return Some((String::new(), 1)), // Nukta modifier
+        0x4D => return Some((String::new(), 1)), // Stray virama
+        _ => {}
+    }
+    // Independent vowels (0x05..=0x14)
+    if let Some(v) = indic_independent_vowel(off) {
+        return Some((v.to_owned(), 1));
+    }
+    // Vowel signs / matras (0x3E..=0x4C)
+    if let Some(m) = indic_matra(off) {
+        return Some((m.to_owned(), 1));
+    }
+    // Consonants (0x15..=0x39)
+    if let Some(mut cons) = indic_consonant(off, base) {
+        let mut step = 1;
+        // Absorb Gurmukhi/Devanagari Nukta dot if present right after consonant
+        if next_off == Some(0x3C) {
+            cons = match cons {
+                "k" | "kh" => "kh",
+                "g" => "gh",
+                "j" => "z",
+                "d" | "dd" => "r",
+                "dh" => "rh",
+                "ph" => "f",
+                other => other,
+            };
+            step = 2;
+        }
+        let after = chars.get(idx + step).copied();
+        let after_off = after.and_then(|a| (a as u32).checked_sub(base)).filter(|&o| o < 0x80);
+        if after_off == Some(0x4D) {
+            // Virama suppresses inherent 'a'
+            return Some((cons.to_owned(), step + 1));
+        }
+        if let Some(matra) = after_off.and_then(indic_matra) {
+            return Some((format!("{cons}{matra}"), step + 1));
+        }
+        // In North Indian scripts (Devanagari/Bengali/Gurmukhi/Gujarati), word-final consonant drops schwa 'a'
+        let north_indic = base <= 0x0A80;
+        let word_end = after.is_none_or(|c| !c.is_alphabetic());
+        let inherent = if north_indic && word_end { "" } else { "a" };
+        return Some((format!("{cons}{inherent}"), step));
+    }
+    // Digits 0..9 in Indic blocks (0x66..=0x6F)
+    if (0x66..=0x6F).contains(&off) {
+        return Some(((off - 0x66).to_string(), 1));
+    }
+    None
+}
+
+fn indic_independent_vowel(off: u32) -> Option<&'static str> {
+    Some(match off {
+        0x05 => "a", 0x06 => "aa", 0x07 => "i", 0x08 => "ee", 0x09 => "u", 0x0A => "oo",
+        0x0B => "ri", 0x0E => "e", 0x0F => "e", 0x10 => "ai", 0x12 => "o", 0x13 => "o", 0x14 => "au",
+        _ => return None,
+    })
+}
+
+fn indic_matra(off: u32) -> Option<&'static str> {
+    Some(match off {
+        0x3E => "aa", 0x3F => "i", 0x40 => "ee", 0x41 => "u", 0x42 => "oo", 0x43 => "ri",
+        0x46 => "e", 0x47 => "e", 0x48 => "ai", 0x4A => "o", 0x4B => "o", 0x4C => "au",
+        _ => return None,
+    })
+}
+
+fn indic_consonant(off: u32, base: u32) -> Option<&'static str> {
+    Some(match off {
+        0x15 => "k", 0x16 => "kh", 0x17 => "g", 0x18 => "gh", 0x19 => "ng",
+        0x1A => "ch", 0x1B => "chh", 0x1C => "j", 0x1D => "jh", 0x1E => "ny",
+        0x1F => "t", 0x20 => "th", 0x21 => "d", 0x22 => "dh", 0x23 => "n",
+        0x24 => "t", 0x25 => "th", 0x26 => "d", 0x27 => "dh", 0x28 => "n", 0x29 => "n",
+        0x2A => "p", 0x2B => "ph", 0x2C => "b", 0x2D => "bh", 0x2E => "m",
+        0x2F => "y", 0x30 => "r", 0x31 => "r", 0x32 => "l", 0x33 => "l", 0x34 => if base >= 0x0B80 { "zh" } else { "l" },
+        0x35 => "v", 0x36 => "sh", 0x37 => "sh", 0x38 => "s", 0x39 => "h",
+        _ => return None,
+    })
+}
+
+fn romanize_cyrillic(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'А' | 'а' => "a", 'Б' | 'б' => "b", 'В' | 'в' => "v", 'Г' | 'г' => "g", 'Д' | 'д' => "d",
+        'Е' | 'е' => "e", 'Ё' | 'ё' => "yo", 'Ж' | 'ж' => "zh", 'З' | 'з' => "z", 'И' | 'и' => "i",
+        'Й' | 'й' => "y", 'К' | 'к' => "k", 'Л' | 'л' => "l", 'М' | 'м' => "m", 'Н' | 'н' => "n",
+        'О' | 'о' => "o", 'П' | 'п' => "p", 'Р' | 'р' => "r", 'С' | 'с' => "s", 'Т' | 'т' => "t",
+        'У' | 'у' => "u", 'Ф' | 'ф' => "f", 'Х' | 'х' => "kh", 'Ц' | 'ц' => "ts", 'Ч' | 'ч' => "ch",
+        'Ш' | 'ш' => "sh", 'Щ' | 'щ' => "shch", 'Ъ' | 'ъ' | 'Ь' | 'ь' => "", 'Ы' | 'ы' => "y",
+        'Э' | 'э' => "e", 'Ю' | 'ю' => "yu", 'Я' | 'я' => "ya",
+        _ => return None,
+    })
+}
+
+fn romanize_arabic(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        'ا' | 'أ' | 'إ' | 'آ' | 'ى' => "a", 'ب' => "b", 'ت' | 'ة' => "t", 'ث' => "th",
+        'ج' => "j", 'ح' | 'ه' => "h", 'خ' => "kh", 'د' => "d", 'ذ' => "dh",
+        'ر' => "r", 'ز' => "z", 'س' => "s", 'ش' => "sh", 'ص' => "s", 'ض' => "d",
+        'ط' => "t", 'ظ' => "z", 'ع' => "a", 'غ' => "gh", 'ف' => "f", 'ق' => "q",
+        'ك' => "k", 'ل' => "l", 'م' => "m", 'ن' => "n", 'و' | 'ؤ' => "w", 'ي' | 'ئ' => "y",
+        '\u{064E}' => "a", '\u{0650}' => "i", '\u{064F}' => "u", // Harakat vowels
+        _ => return None,
     })
 }
 
@@ -915,7 +1358,7 @@ fn playable(response: &Value) -> bool {
     response["playabilityStatus"]["status"] == "OK"
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn audio(response: &Value) -> Option<Stream> {
     audio_with_quality(response, false)
 }
@@ -1684,5 +2127,29 @@ mod tests {
         );
         assert_eq!(song("(Official Video)", "Someone"), pair("(Official Video)", "Someone"));
         assert_eq!(song("Çağrı (Lyric Video)", "Şehinşah"), pair("Çağrı", "Şehinşah"));
+    }
+
+    #[test]
+    fn parses_multi_timestamp_lrc_and_romanizes_scripts() {
+        let multi = json!({
+            "syncedLyrics": "[01:05.00][00:12.50] Chorus line\n[00:30:25] Colon millis",
+            "plainLyrics": null
+        });
+        let lyrics = lrclib_lyrics(&multi).unwrap();
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0], (12_500, "Chorus line".to_owned()));
+        assert_eq!(lyrics.lines[1], (30_250, "Colon millis".to_owned()));
+        assert_eq!(lyrics.lines[2], (65_000, "Chorus line".to_owned()));
+
+        assert_eq!(parse_duration_secs("3:45"), Some(225));
+        assert_eq!(parse_duration_secs("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_secs("bad"), None);
+
+        assert_eq!(romanize_line("Already English lyrics"), "Already English lyrics");
+        assert_eq!(romanize_line("दिल तू जान तू"), "dil too jaan too");
+        assert_eq!(romanize_line("사랑"), "sarang");
+        assert_eq!(romanize_line("さくら"), "sakura");
+        assert!(is_mostly_latin("Hello world"));
+        assert!(!is_mostly_latin("दिल तू जान तू"));
     }
 }

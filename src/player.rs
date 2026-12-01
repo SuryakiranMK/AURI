@@ -1213,15 +1213,6 @@ impl Player {
         self.shared.eq_preamp.store(preamp_db.to_bits(), Relaxed);
     }
 
-    #[allow(dead_code)]
-    pub fn loudness_normalizer(&self) -> bool {
-        self.shared.loudness_normalizer.load(Relaxed)
-    }
-
-    #[allow(dead_code)]
-    pub fn set_loudness_gain(&self, gain: f32) {
-        self.shared.loudness_gain.store(gain.to_bits(), Relaxed);
-    }
 
     pub fn position_ms(&self) -> u64 {
         self.shared.position_ms.load(Relaxed)

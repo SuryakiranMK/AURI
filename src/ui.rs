@@ -32,8 +32,6 @@ const FLOATING: Color32 = rgb(0x181A24);
 const SIDEBAR_WIDTH: f32 = 244.0;
 const QUEUE_WIDTH: f32 = 336.0;
 const BAR_HEIGHT: f32 = 84.0;
-#[allow(dead_code)]
-const ACCOUNT_HEIGHT: f32 = 68.0;
 const UPDATE_HEIGHT: f32 = 50.0;
 const AMBIENT_HEIGHT: f32 = 380.0;
 const HERO_ART: f32 = 216.0;
@@ -58,8 +56,6 @@ const PAGE_FADE: f64 = 0.12;
 const SETTINGS_WIDTH: f32 = 740.0;
 const SETTING_ROW: f32 = 52.0;
 const HOTKEY_ROW: f32 = 56.0;
-#[allow(dead_code)]
-const STATUS_ROW: f32 = 26.0;
 const CARD_RADIUS: f32 = 12.0;
 
 const fn rgb(hex: u32) -> Color32 {
@@ -768,8 +764,11 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     describe(&close_resp, "Close");
     if close_resp.clicked() {
         if app.saved.close_to_tray {
-            // Closing hides to the tray instead of quitting.
-            out.push(Action::HideToTray);
+            if app.saved.close_to_game_mode && (app.playing() || app.player.loading() || app.in_game_mode) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                out.push(Action::HideToTray);
+            }
         } else {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -2356,48 +2355,6 @@ fn rotating_circular_artwork(ui: &Ui, art: &Art, url: &str, center: Pos2, radius
         ui.painter().circle_filled(center, radius, veil(0.06));
         ui.painter().text(center, Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(20.0), pal_color);
         ui.painter().circle_stroke(center, radius, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.40)));
-    }
-}
-
-#[allow(dead_code)]
-fn rotating_circular_artwork_clipped(painter: &Painter, ctx: &egui::Context, art: &Art, url: &str, center: Pos2, radius: f32, angle: f32, pal_color: Color32) {
-    if let Some(picture) = art.get(ctx, url, radius * 2.0) {
-        let segments = 32;
-        let mut mesh = egui::Mesh::with_texture(picture.id);
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: center,
-            uv: pos2(0.5, 0.5),
-            color: Color32::WHITE,
-        });
-
-        for i in 0..segments {
-            let theta = i as f32 * std::f32::consts::TAU / segments as f32;
-            let pos = pos2(center.x + radius * theta.cos(), center.y + radius * theta.sin());
-            let uv_theta = theta + angle;
-            let uv = pos2(0.5 + 0.5 * uv_theta.cos(), 0.5 + 0.5 * uv_theta.sin());
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos,
-                uv,
-                color: Color32::WHITE,
-            });
-        }
-
-        for i in 1..segments {
-            mesh.indices.extend_from_slice(&[0, i as u32, (i + 1) as u32]);
-        }
-        mesh.indices.extend_from_slice(&[0, segments as u32, 1]);
-
-        painter.add(Shape::mesh(mesh));
-
-        // Vinyl center spindle hole with silver border & groove rings
-        painter.circle_filled(center, 5.0, Color32::BLACK);
-        painter.circle_stroke(center, 5.0, Stroke::new(1.0_f32, Color32::from_rgb(180, 180, 190)));
-        painter.circle_stroke(center, radius * 0.55, Stroke::new(0.8_f32, veil(0.18)));
-        painter.circle_stroke(center, radius - 1.0, Stroke::new(1.2_f32, pal_color.gamma_multiply(0.70)));
-    } else {
-        painter.circle_filled(center, radius, veil(0.06));
-        painter.text(center, Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(24.0), pal_color);
-        painter.circle_stroke(center, radius, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.40)));
     }
 }
 
@@ -4059,21 +4016,6 @@ fn wash(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
     painter.add(Shape::mesh(mesh));
 }
 
-#[allow(dead_code)]
-fn horizontal_wash(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
-    if left == right {
-        return;
-    }
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), left);
-    mesh.colored_vertex(rect.right_top(), right);
-    mesh.colored_vertex(rect.left_bottom(), left);
-    mesh.colored_vertex(rect.right_bottom(), right);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 2, 3);
-    painter.add(Shape::mesh(mesh));
-}
-
 fn horizontal_wash_3(painter: &egui::Painter, rect: Rect, left: Color32, mid: Color32, right: Color32) {
     let mut mesh = egui::Mesh::default();
     let mid_x = rect.left() + rect.width() * 0.38;
@@ -4105,25 +4047,6 @@ fn entrance(ui: &Ui, scene: Id) -> f32 {
         ui.ctx().request_repaint();
     }
     progress * (2.0 - progress)
-}
-
-#[allow(dead_code)]
-fn draw_rotating_vinyl(painter: &Painter, center: Pos2, radius: f32, angle: f32, mood_color: Color32) {
-    painter.circle_filled(center, radius, Color32::from_rgb(14, 15, 18));
-    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)));
-
-    painter.circle_stroke(center, radius * 0.85, Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)));
-    painter.circle_stroke(center, radius * 0.70, Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)));
-    painter.circle_stroke(center, radius * 0.55, Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 12)));
-
-    let label_radius = radius * 0.42;
-    painter.circle_filled(center, label_radius, mood_color.gamma_multiply(0.80));
-
-    let p_line = center + vec2(angle.cos(), angle.sin()) * (label_radius - 2.0);
-    painter.line_segment([center, p_line], Stroke::new(1.5_f32, Color32::WHITE));
-
-    painter.circle_filled(center, 5.0, Color32::BLACK);
-    painter.circle_stroke(center, 5.0, Stroke::new(1.0_f32, Color32::from_rgb(180, 180, 190)));
 }
 
 fn home_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, home_load: Option<&Load>) {
@@ -5237,24 +5160,6 @@ fn row_base(ui: &mut Ui, sym: &str, title: &str, desc: &str) -> Rect {
     label(ui, pos2(row.left() + 34.0, title_y), Align2::LEFT_CENTER, title, medium(13.5), TEXT, full - 320.0);
     if !desc.is_empty() {
         label(ui, pos2(row.left() + 34.0, title_y + 18.0), Align2::LEFT_CENTER, desc, sans(11.5), MUTED, full - 320.0);
-    }
-    row
-}
-
-/// `row_base` styled for menu-width popups: the same icon/title/description
-/// composition as settings rows, with clamps that fit the narrower column.
-#[allow(dead_code)]
-fn team_row(ui: &mut Ui, sym: &str, title: &str, desc: &str) -> Rect {
-    let full = ui.available_width();
-    let height = if desc.is_empty() { ROW_PLAIN } else { ROW_DESC };
-    let (row, _) = ui.allocate_exact_size(vec2(full, height), Sense::hover());
-    let title_y = if desc.is_empty() { row.center().y } else { row.center().y - 10.0 };
-    ui.painter().text(pos2(row.left() + 6.0, title_y), Align2::CENTER_CENTER, sym, glyph(17.0), MUTED);
-    if !title.is_empty() {
-        label(ui, pos2(row.left() + 34.0, title_y), Align2::LEFT_CENTER, title, medium(13.5), TEXT, full - 124.0);
-    }
-    if !desc.is_empty() {
-        label(ui, pos2(row.left() + 34.0, title_y + 18.0), Align2::LEFT_CENTER, desc, sans(11.0), MUTED, full - 124.0);
     }
     row
 }
@@ -8513,14 +8418,6 @@ fn nav_item(ui: &mut Ui, symbol: &str, text: &str, active: bool, trailing: &str,
     response
 }
 
-#[allow(dead_code)]
-fn mark(ui: &Ui, center: Pos2, radius: f32) {
-    let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
-    ui.painter().circle_filled(center, radius, accent);
-    ui.painter().circle_stroke(center, radius * 0.55, Stroke::new(radius * 0.09, PANEL));
-    ui.painter().circle_filled(center, radius * 0.18, PANEL);
-}
-
 fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     let full = ui.available_width();
     let pad = 24.0;
@@ -9098,24 +8995,6 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     ui.add_space(40.0);
 }
 
-#[allow(dead_code)]
-static BRAND_BANNER: LazyLock<eframe::egui::ColorImage> = LazyLock::new(|| {
-    let bytes = include_bytes!("../assets/banner_left.jpg");
-    let img = image::load_from_memory(bytes).expect("Failed to load brand banner").to_rgba8();
-    let (w, h) = img.dimensions();
-    let mut raw = img.into_raw();
-    for chunk in raw.chunks_exact_mut(4) {
-        let v = chunk[0].max(chunk[1]).max(chunk[2]);
-        if v <= 16 {
-            chunk[3] = 0;
-        } else if v < 36 {
-            let factor = (v - 16) as f32 / 20.0;
-            chunk[3] = (chunk[3] as f32 * factor) as u8;
-        }
-    }
-    eframe::egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw)
-});
-
 fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     let area = ui.max_rect();
     let is_light = app.saved.theme_mode == ThemeMode::Light;
@@ -9469,84 +9348,6 @@ fn update_offer(app: &App, ui: &Ui, slot: Rect, out: &mut Vec<Action>) {
     }
     if response.clicked() {
         out.push(Action::OpenUpdateDialog);
-    }
-}
-
-#[allow(dead_code)]
-fn account(app: &App, ui: &Ui, foot: Rect, out: &mut Vec<Action>) {
-    let pal_color = app.saved.theme_palette.color();
-    ui.painter().hline(foot.x_range(), foot.top(), Stroke::new(1.0_f32, veil(0.06)));
-    let mid_y = foot.center().y;
-    let btn_size = Vec2::splat(34.0);
-
-    let step = foot.width() / 4.0;
-    let b1_x = foot.left() + step * 0.5;
-    let b2_x = foot.left() + step * 1.5;
-    let b3_x = foot.left() + step * 2.5;
-    let b4_x = foot.left() + step * 3.5;
-
-    // 1. Account Button
-    let acc_slot = Rect::from_center_size(pos2(b1_x, mid_y), btn_size);
-    match &app.saved.account {
-        Some(account) => {
-            let avatar = Rect::from_center_size(acc_slot.center(), Vec2::splat(28.0));
-            artwork(ui, &app.art, &account.photo, avatar, 14.0);
-            let resp = ui.interact(acc_slot, Id::new("account-menu-btn"), Sense::click());
-            describe(&resp, &format!("Account: {}", account.name));
-            egui::Popup::menu(&resp).gap(4.0).align(egui::RectAlign::TOP_START).show(|ui| {
-                ui.set_width(MENU_WIDTH);
-                ui.label(RichText::new(&account.name).strong());
-                if app.accounts.len() > 1 {
-                    for channel in &app.accounts {
-                        let chosen = channel.page == account.page;
-                        let symbol = if chosen { icon::CHECK } else { "" };
-                        let row = menu_row(ui, symbol, glyph(15.0), pal_color, &channel.name);
-                        if row.clicked() && !chosen {
-                            out.push(Action::SwitchAccount(channel.clone()));
-                        }
-                    }
-                }
-                if menu_row(ui, icon::SIGN_OUT, glyph(15.0), MUTED, "Sign out").clicked() {
-                    out.push(Action::SignOut);
-                }
-            });
-        }
-        None => {
-            if icon_button(ui, acc_slot, Id::new("sign-in"), icon::USER_CIRCLE, glyph(19.0), MUTED, "Sign in").clicked() {
-                out.push(Action::OpenSignIn);
-            }
-        }
-    }
-
-    // 2. Equalizer Button
-    let is_eq = matches!(app.route(), Route::Settings(SettingsTab::Equalizer));
-    let eq_slot = Rect::from_center_size(pos2(b2_x, mid_y), btn_size);
-    let pal_color = app.saved.theme_palette.color();
-    let eq_tone = if is_eq { pal_color } else { MUTED };
-    if icon_button(ui, eq_slot, Id::new("sound-eq-btn"), icon::SLIDERS, glyph(18.0), eq_tone, "Equalizer").clicked() {
-        out.push(Action::Go(Route::Settings(SettingsTab::Equalizer)));
-    }
-
-    // 3. Update Check Button (between Equalizer and Settings)
-    let upd_slot = Rect::from_center_size(pos2(b3_x, mid_y), btn_size);
-    let has_upd = app.update.is_some();
-    let upd_icon = if has_upd { icon::ARROW_CIRCLE_UP } else { icon::ARROW_CLOCKWISE };
-    let upd_tone = if has_upd { pal_color } else { MUTED };
-    let upd_hint = if has_upd { "Update Available (Click to Install)" } else { "Check for Updates" };
-    if icon_button(ui, upd_slot, Id::new("dock-update-btn"), upd_icon, if has_upd { solid(18.0) } else { glyph(18.0) }, upd_tone, upd_hint).clicked() {
-        if has_upd {
-            out.push(Action::OpenUpdateDialog);
-        } else {
-            out.push(Action::CheckUpdate);
-        }
-    }
-
-    // 4. Settings Button
-    let is_settings = matches!(app.route(), Route::Settings(tab) if *tab != SettingsTab::Equalizer);
-    let set_slot = Rect::from_center_size(pos2(b4_x, mid_y), btn_size);
-    let set_tone = if is_settings { pal_color } else { MUTED };
-    if icon_button(ui, set_slot, Id::new("settings-btn"), icon::GEAR_SIX, glyph(18.0), set_tone, "Settings").clicked() {
-        out.push(Action::Go(Route::Settings(SettingsTab::General)));
     }
 }
 
@@ -10198,6 +9999,34 @@ fn diagnostics_modal(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) 
     }
 }
 
+fn underline_tab(ui: &Ui, at: Pos2, id: Id, text: &str, active: bool, accent: Color32, compact: bool) -> Response {
+    let font = if active { bold(if compact { 13.0 } else { 13.5 }) } else { medium(if compact { 13.0 } else { 13.5 }) };
+    let galley = fit(ui, text, font, TEXT, 140.0, 1);
+    let pad_x = if compact { 10.0 } else { 14.0 };
+    let h = if compact { 28.0 } else { 32.0 };
+    let rect = Rect::from_min_size(at, vec2(galley.size().x + pad_x * 2.0, h));
+    let response = ui.interact(rect, id, Sense::click());
+    let hover = hover_of(ui, &response);
+    let ink = if active { Color32::WHITE } else { MUTED.lerp_to_gamma(TEXT, hover) };
+    ui.painter()
+        .galley_with_override_text_color(rect.center() - galley.size() / 2.0 - vec2(0.0, 1.0), galley, ink);
+    if active {
+        let bar_rect = Rect::from_min_max(
+            pos2(rect.left() + pad_x * 0.5, rect.bottom() - 2.0),
+            pos2(rect.right() - pad_x * 0.5, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar_rect, 1.0, accent);
+    } else if hover > 0.05 {
+        let bar_rect = Rect::from_min_max(
+            pos2(rect.left() + pad_x * 0.7, rect.bottom() - 1.5),
+            pos2(rect.right() - pad_x * 0.7, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar_rect, 1.0, veil(0.25 * hover));
+    }
+    describe(&response, text);
+    response
+}
+
 fn queue_panel(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     let area = ui.max_rect();
     let cover = app.now_playing().map(|item| app.saved.covers.of(item));
@@ -10205,6 +10034,7 @@ fn queue_panel(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
         .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
         .map(|picture| picture.tint);
     let glow = mood(ui, "queue-glow", tint, PANEL, 0.3);
+
     match app.saved.queue_backdrop {
         crate::app::PanelBackdrop::Solid => {}
         crate::app::PanelBackdrop::Artwork => {
@@ -10223,13 +10053,22 @@ fn queue_panel(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
         crate::app::PanelBackdrop::Unified => paint_page_backdrop(ui, app, area),
     }
     ui.painter().vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0_f32, veil(0.06)));
+
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         Frame::new().inner_margin(Margin::same(20)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (q_head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
             label(ui, pos2(q_head.left(), q_head.center().y), Align2::LEFT_CENTER, "NOW PLAYING", bold(11.0), FAINT, 120.0);
             if app.saved.queue_retractable {
-                let col_resp = icon_button(ui, Rect::from_center_size(pos2(q_head.right() - 8.0, q_head.center().y), vec2(20.0, 20.0)), Id::new("queue-collapse-btn"), icon::CARET_RIGHT, solid(15.0), MUTED, "Collapse queue");
+                let col_resp = icon_button(
+                    ui,
+                    Rect::from_center_size(pos2(q_head.right() - 8.0, q_head.center().y), vec2(20.0, 20.0)),
+                    Id::new("queue-collapse-btn"),
+                    icon::CARET_RIGHT,
+                    solid(15.0),
+                    MUTED,
+                    "Collapse queue",
+                );
                 if col_resp.clicked() {
                     out.push(Action::ToggleQueue);
                 }
@@ -10273,20 +10112,77 @@ fn queue_panel(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
     });
 }
 
-fn tab(ui: &Ui, at: Pos2, text: &str, active: bool) -> Response {
-    let galley = fit(ui, text, medium(13.5), TEXT, 160.0, 1);
-    let rect = Rect::from_min_size(at, vec2(galley.size().x + 28.0, 32.0));
-    let response = ui.interact(rect, Id::new(("tab", text)), Sense::click());
-    let hover = hover_of(ui, &response);
-    ui.painter().rect_filled(rect, 16.0, veil(if active { 0.12 } else { 0.06 * hover }));
-    let ink = if active { TEXT } else { MUTED.lerp_to_gamma(TEXT, hover) };
-    ui.painter()
-        .galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
-    describe(&response, text);
-    response
+fn lyrics_mini_pill(ui: &Ui, rect: Rect, id: Id, text: &str, active: bool, accent: Color32, hint: &str) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let hov = hover_of(ui, &resp);
+    let fill = if active {
+        accent.gamma_multiply(0.22)
+    } else {
+        Color32::from_white_alpha((12.0 + 18.0 * hov) as u8)
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    if active {
+        ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.5)), StrokeKind::Inside);
+    }
+    let ink = if active { accent } else { MUTED.lerp_to_gamma(Color32::WHITE, hov) };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, medium(11.0), ink);
+    describe(&resp, hint);
+    resp
 }
 
-fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
+fn format_offset_badge(offset_ms: i64) -> String {
+    let secs = offset_ms as f32 / 1000.0;
+    if offset_ms > 0 {
+        format!("+{secs:.1}s")
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+fn paint_lyrics_galley(
+    ui: &Ui,
+    pos: Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    blur_radius: f32,
+    active_glow: f32,
+) {
+    if blur_radius <= 0.15 {
+        if active_glow > 0.01 {
+            let glow_col = Color32::from_white_alpha((26.0 * active_glow) as u8);
+            for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                ui.painter().galley_with_override_text_color(pos + vec2(dx, dy), galley.clone(), glow_col);
+            }
+        }
+        ui.painter().galley_with_override_text_color(pos, galley, color);
+        return;
+    }
+    // 24-point Vogel-spiral Gaussian disk: uniform non-banded coverage with zero spoked moire.
+    const SAMPLES: usize = 24;
+    const GOLDEN_ANGLE: f32 = 2.39996323;
+    let mut weights = [0.0_f32; SAMPLES];
+    let mut offsets = [Vec2::ZERO; SAMPLES];
+    let mut total_w = 0.0_f32;
+    for i in 0..SAMPLES {
+        let frac = (i as f32 + 0.5) / (SAMPLES as f32);
+        let norm_r = frac.sqrt();
+        let angle = (i as f32) * GOLDEN_ANGLE;
+        let r = blur_radius * norm_r;
+        offsets[i] = vec2(angle.cos() * r, angle.sin() * r);
+        let w = (-2.4 * norm_r * norm_r).exp();
+        weights[i] = w;
+        total_w += w;
+    }
+    // Slight >1.0 energy factor compensates for premultiplied dark-backdrop attenuation at wide radii.
+    let norm = 1.45 / total_w.max(0.001);
+    for i in 0..SAMPLES {
+        let tap_col = color.gamma_multiply((weights[i] * norm).clamp(0.02, 0.25));
+        ui.painter().galley_with_override_text_color(pos + offsets[i], galley.clone(), tap_col);
+    }
+}
+
+fn lyrics_view_mode(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
+    let pal_color = app.saved.theme_palette.color();
     let lyrics = match app.lyrics.as_ref().map(|(_, words)| words) {
         Some(Words::Ready(lyrics)) => lyrics,
         Some(Words::Missing) => {
@@ -10296,53 +10192,155 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
                 "No lyrics for this song",
                 "YouTube Music and lrclib do not have them yet.",
             );
+            ui.add_space(8.0);
+            let retry_rect = Rect::from_center_size(pos2(ui.available_rect_before_wrap().center().x, ui.cursor().top() + 16.0), vec2(156.0, 30.0));
+            if lyrics_mini_pill(ui, retry_rect, Id::new("lyrics-retry-missing"), "Search lrclib.net", false, pal_color, "Retry lookup on lrclib.net").clicked() {
+                out.push(Action::RefetchLyrics(true));
+            }
             return;
         }
         Some(Words::Failed) => {
-            message(ui, icon::WARNING_CIRCLE, "Lyrics did not load", "Open this tab again to retry.");
+            message(ui, icon::WARNING_CIRCLE, "Lyrics did not load", "Could not fetch lyrics right now.");
+            ui.add_space(8.0);
+            let retry_rect = Rect::from_center_size(pos2(ui.available_rect_before_wrap().center().x, ui.cursor().top() + 16.0), vec2(116.0, 30.0));
+            if lyrics_mini_pill(ui, retry_rect, Id::new("lyrics-retry-fail"), "Try again", false, pal_color, "Retry loading lyrics").clicked() {
+                out.push(Action::RefetchLyrics(false));
+            }
             return;
         }
         Some(Words::Loading) | None => {
             let pulse = veil(0.05 + 0.025 * (ui.input(|input| input.time) * 3.2).sin() as f32);
             ui.ctx().request_repaint_after(Duration::from_millis(60));
-            for share in [0.7, 0.9, 0.55, 0.8, 0.65, 0.4] {
-                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-                let bar = Rect::from_min_size(row.min + vec2(0.0, 10.0), vec2(row.width() * share, 20.0));
+            ui.add_space(18.0);
+            for share in [0.68, 0.88, 0.52, 0.78, 0.62, 0.42] {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                let w = row.width() * share;
+                let x = if app.saved.lyrics_align_center {
+                    row.center().x - w * 0.5
+                } else {
+                    row.left() + 4.0
+                };
+                let bar = Rect::from_min_size(pos2(x, row.top() + 8.0), vec2(w, 18.0));
                 ui.painter().rect_filled(bar, 6.0, pulse);
             }
             return;
         }
     };
-    let pal_color = app.saved.theme_palette.color();
-    let (tag_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let is_synced = lyrics.synced && app.saved.lyrics_synced_mode;
-    let (sync_text, sync_icon) = if is_synced {
-        ("Synchronized Karaoke Lyrics", icon::SPARKLE)
-    } else {
-        ("Plain Lyrics", icon::TEXT_T)
-    };
-    let tag_rect = Rect::from_min_size(tag_row.min, vec2(196.0, 22.0));
-    ui.painter().rect_filled(tag_rect, 6.0, pal_color.gamma_multiply(0.12));
-    ui.painter().rect_stroke(tag_rect, 6.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.30)), StrokeKind::Inside);
-    ui.painter().text(pos2(tag_rect.left() + 10.0, tag_rect.center().y), Align2::LEFT_CENTER, sync_icon, glyph(12.0), pal_color);
-    ui.painter().text(pos2(tag_rect.left() + 26.0, tag_rect.center().y), Align2::LEFT_CENTER, sync_text, medium(11.0), pal_color);
-    ui.add_space(8.0);
 
+    let item = app.now_playing();
+    let vid = item.map(|it| it.video_id.clone()).unwrap_or_default();
+    let offset_ms = app.saved.lyrics_offsets.get(&vid).copied().unwrap_or(0);
+    let is_synced = lyrics.synced && app.saved.lyrics_synced_mode;
+    let align_center = app.saved.lyrics_align_center;
+    let romanize = app.saved.lyrics_romanized;
+
+    // 1. Sleek Top Controls Bar
+    let (ctrl_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let src_text = if is_synced { "Synced" } else { "Unsynced" };
+    label(
+        ui,
+        pos2(ctrl_row.left() + 2.0, ctrl_row.center().y),
+        Align2::LEFT_CENTER,
+        src_text,
+        sans(11.0),
+        Color32::from_white_alpha(125),
+        (ctrl_row.width() - 285.0).max(50.0),
+    );
+
+    let mut cx_r = ctrl_row.right();
+    let cy = ctrl_row.center().y;
+
+    // Alignment toggle
+    let al_rect = Rect::from_center_size(pos2(cx_r - 12.0, cy), vec2(24.0, 22.0));
+    if icon_button(
+        ui,
+        al_rect,
+        Id::new("lyr-align-btn"),
+        icon::TEXT_ALIGN_CENTER,
+        glyph(13.0),
+        if app.saved.lyrics_align_center { pal_color } else { MUTED },
+        if app.saved.lyrics_align_center { "Center aligned (click for left)" } else { "Left aligned (click for center)" },
+    )
+    .clicked()
+    {
+        out.push(Action::SetLyricsAlignCenter(!app.saved.lyrics_align_center));
+    }
+    cx_r -= 28.0;
+
+    // Font Size A+ / A-
+    let plus_rect = Rect::from_center_size(pos2(cx_r - 13.0, cy), vec2(24.0, 22.0));
+    if lyrics_mini_pill(ui, plus_rect, Id::new("lyr-font-up"), "A+", false, pal_color, "Increase lyric font size").clicked() {
+        out.push(Action::SetLyricsFontSize((app.saved.lyrics_font_size + 2.0).clamp(16.0, 36.0)));
+    }
+    cx_r -= 26.0;
+    let minus_rect = Rect::from_center_size(pos2(cx_r - 13.0, cy), vec2(24.0, 22.0));
+    if lyrics_mini_pill(ui, minus_rect, Id::new("lyr-font-down"), "A−", false, pal_color, "Decrease lyric font size").clicked() {
+        out.push(Action::SetLyricsFontSize((app.saved.lyrics_font_size - 2.0).clamp(16.0, 36.0)));
+    }
+    cx_r -= 30.0;
+
+    // Script Toggle: Original language script (default) vs Phonetic English-letter script (NOT translation)
+    let script_w = 56.0;
+    let script_rect = Rect::from_center_size(pos2(cx_r - script_w * 0.5, cy), vec2(script_w, 22.0));
+    let script_label = if romanize { "English" } else { "Original" };
+    let script_hint = if romanize {
+        "Phonetic English script (not translated) — click for original script"
+    } else {
+        "Original language script — click for phonetic English script (not translated)"
+    };
+    if lyrics_mini_pill(ui, script_rect, Id::new("lyr-romanize"), script_label, romanize, pal_color, script_hint).clicked() {
+        out.push(Action::SetLyricsRomanized(!romanize));
+    }
+    cx_r -= script_w + 6.0;
+
+    // Sync Offset Nudge (-0.5s | 0.0s | +0.5s) when synced
+    if lyrics.synced && !vid.is_empty() {
+        let p_rect = Rect::from_center_size(pos2(cx_r - 12.0, cy), vec2(22.0, 22.0));
+        if lyrics_mini_pill(ui, p_rect, Id::new("lyr-off-plus"), "+", false, pal_color, "Shift lyrics +0.5s earlier").clicked() {
+            out.push(Action::NudgeLyricsOffset(vid.clone(), 500));
+        }
+        cx_r -= 24.0;
+
+        if offset_ms != 0 {
+            let badge_w = 42.0;
+            let rst_rect = Rect::from_center_size(pos2(cx_r - badge_w * 0.5, cy), vec2(badge_w, 22.0));
+            if lyrics_mini_pill(ui, rst_rect, Id::new("lyr-off-reset"), &format_offset_badge(offset_ms), true, pal_color, "Click to reset sync offset").clicked() {
+                out.push(Action::NudgeLyricsOffset(vid.clone(), 0));
+            }
+            cx_r -= badge_w + 2.0;
+        }
+
+        let m_rect = Rect::from_center_size(pos2(cx_r - 12.0, cy), vec2(22.0, 22.0));
+        if lyrics_mini_pill(ui, m_rect, Id::new("lyr-off-minus"), "−", false, pal_color, "Shift lyrics −0.5s later").clicked() {
+            out.push(Action::NudgeLyricsOffset(vid.clone(), -500));
+        }
+    }
+
+    ui.add_space(4.0);
+
+    // 2. Scrollable Lyrics Body
     let position = app.player.position_ms();
+    let effective_pos = (position as i64 + offset_ms).max(0) as u64;
     let sung = if is_synced {
-        lyrics.lines.iter().rposition(|(start, _)| *start <= position)
+        lyrics.lines.iter().rposition(|(start, _)| *start <= effective_pos)
     } else {
         None
     };
-    let follow = Id::new("lyrics-follow");
-    let moved = ui.data(|data| data.get_temp::<Option<usize>>(follow)) != Some(sung);
-    ui.data_mut(|data| data.insert_temp(follow, sung));
 
-    // Manual scroll grace period: prevent auto-scroll from aggressively fighting user manual scrolling
-    let scroll_grace_id = Id::new("lyrics-manual-scroll-time");
-    let catchup_id = Id::new("lyrics-auto-scroll-catchup");
+    if is_synced && app.playing() {
+        ui.ctx().request_repaint_after(Duration::from_millis(24));
+    }
+
+    let follow_id = Id::new(("lyrics-follow", &vid));
+    let moved = ui.data(|data| data.get_temp::<Option<usize>>(follow_id)) != Some(sung);
+    ui.data_mut(|data| data.insert_temp(follow_id, sung));
+
+    let body_rect = ui.available_rect_before_wrap();
+    let pointer_in_body = ui.rect_contains_pointer(body_rect);
+    let scroll_grace_id = Id::new(("lyrics-manual-scroll-time", &vid));
+    let catchup_id = Id::new(("lyrics-auto-scroll-catchup", &vid));
     let now = ui.input(|i| i.time);
-    let user_scrolled = ui.input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.smooth_scroll_delta.y.abs() > 0.1);
+    let user_scrolled = pointer_in_body && ui.input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.smooth_scroll_delta.y.abs() > 0.1);
     if user_scrolled {
         ui.data_mut(|data| {
             data.insert_temp(scroll_grace_id, now);
@@ -10352,7 +10350,7 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
 
     let last_manual_scroll = ui.data(|data| data.get_temp::<f64>(scroll_grace_id)).unwrap_or(0.0);
     const MANUAL_SCROLL_GRACE_SECS: f64 = 3.5;
-    let in_grace_period = (now - last_manual_scroll) < MANUAL_SCROLL_GRACE_SECS;
+    let in_grace_period = last_manual_scroll > 0.0 && (now - last_manual_scroll) < MANUAL_SCROLL_GRACE_SECS;
     let mut needs_catchup = ui.data(|data| data.get_temp::<bool>(catchup_id)).unwrap_or(false);
 
     if moved && in_grace_period {
@@ -10360,87 +10358,217 @@ fn lyrics_view(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
         needs_catchup = true;
     }
 
-    if in_grace_period {
-        let remaining = MANUAL_SCROLL_GRACE_SECS - (now - last_manual_scroll);
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining.max(0.1)));
+    let base_sz = app.saved.lyrics_font_size.clamp(18.0, 36.0);
+    let dim_unsung = app.saved.lyrics_dim_unsung.clamp(0.10, 0.80);
+    let sense = if lyrics.synced { Sense::click() } else { Sense::hover() };
+
+    let mut snap_back = false;
+    let top_pad = if is_synced { (body_rect.height() * 0.34).max(56.0) } else { 24.0 };
+    let bot_pad = if is_synced { (body_rect.height() * 0.45).max(72.0) } else { 48.0 };
+    let scroll_anim_id = Id::new(("lyrics-smooth-scroll-y", &vid));
+    let mut active_center_in_content: Option<f32> = None;
+
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(("lyrics-scroll", &vid))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false]);
+    if is_synced && !in_grace_period && !user_scrolled {
+        if let Some(smooth_y) = ui.data(|d| d.get_temp::<f32>(scroll_anim_id)) {
+            scroll = scroll.vertical_scroll_offset(smooth_y);
+        }
     }
 
-    let width = ui.available_width();
-    let sense = if lyrics.synced { Sense::click() } else { Sense::hover() };
-    let base_sz = app.saved.lyrics_font_size.clamp(16.0, 36.0);
-    let align_center = app.saved.lyrics_align_center;
-    let dim_unsung = app.saved.lyrics_dim_unsung.clamp(0.10, 0.80);
+    let scroll_out = scroll.show(ui, |ui| {
+        let width = ui.available_width();
+        let content_top = ui.cursor().top();
+        ui.add_space(top_pad);
 
-    for (index, (start, line)) in lyrics.lines.iter().enumerate() {
-        if line.is_empty() {
-            ui.add_space(18.0);
-            continue;
+            for (index, (start, line)) in lyrics.lines.iter().enumerate() {
+                if line.is_empty() {
+                    ui.add_space(16.0);
+                    continue;
+                }
+
+                let current = sung == Some(index);
+                let dist = sung.map_or(0usize, |s| s.abs_diff(index));
+                let lit = ui
+                    .ctx()
+                    .animate_bool_with_time(Id::new(("lyr-lit", &vid, index)), current || !is_synced, 0.28);
+
+                // Animated instrumental interlude (`♪`)
+                if line == "♪" {
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, 38.0), sense);
+                    if lyrics.synced && response.clicked() {
+                        let target_ms = (*start as i64 - offset_ms).max(0) as u64;
+                        out.push(Action::Seek(target_ms));
+                        snap_back = true;
+                    }
+                    if current {
+                        active_center_in_content = Some(rect.center().y - content_top);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let cx_dot = if align_center { rect.center().x } else { rect.left() + 26.0 };
+                        let cy_dot = rect.center().y;
+                        let next_start = lyrics.lines.get(index + 1).map(|(t, _)| *t).unwrap_or(start + 4000);
+                        let span = next_start.saturating_sub(*start).max(1500) as f32;
+                        let prog = if current {
+                            ((effective_pos.saturating_sub(*start)) as f32 / span).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        for d in 0..3 {
+                            let dx = cx_dot + (d as f32 - 1.0) * 14.0;
+                            let threshold = (d as f32 + 0.5) / 3.0;
+                            let wave = if current {
+                                0.55 + 0.45 * ((now * 3.8 - d as f64 * 0.7).sin() as f32 * 0.5 + 0.5)
+                            } else {
+                                0.25
+                            };
+                            let alpha = if current && prog >= threshold { 1.0 } else { wave * if current { 0.85 } else { 0.45 } };
+                            let rad = if current { 4.2 + 1.0 * wave } else { 3.2 };
+                            ui.painter().circle_filled(pos2(dx, cy_dot), rad, Color32::WHITE.gamma_multiply(alpha));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    continue;
+                }
+
+                let shown_line = if romanize {
+                    crate::ytm::romanize_line(line)
+                } else {
+                    line.clone()
+                };
+                let font = if current { bold(base_sz) } else { medium(base_sz) };
+                let text_max_w = (width - 56.0).max(120.0);
+
+                let mut job = LayoutJob::simple(shown_line, font, TEXT, text_max_w);
+                if align_center {
+                    job.halign = Align::Center;
+                }
+                job.wrap = TextWrapping {
+                    max_width: text_max_w,
+                    max_rows: usize::MAX,
+                    break_anywhere: false,
+                    overflow_character: None,
+                };
+                let galley = ui.painter().layout_job(job);
+                let row_h = galley.size().y + 22.0;
+                let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), sense);
+
+                if lyrics.synced && response.clicked() {
+                    let target_ms = (*start as i64 - offset_ms).max(0) as u64;
+                    out.push(Action::Seek(target_ms));
+                    snap_back = true;
+                }
+
+                if current {
+                    active_center_in_content = Some(rect.center().y - content_top);
+                }
+
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+
+                let hover = hover_of(ui, &response);
+                if hover > 0.05 && !current {
+                    ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), 8.0, Color32::from_white_alpha((12.0 * hover) as u8));
+                }
+
+                // Sharp current + 1-line prev/next (dist <= 1); progressive blur & dim for dist >= 2
+                let (base_alpha, base_blur) = if !is_synced {
+                    (0.92, 0.0)
+                } else if current {
+                    (1.0, 0.0)
+                } else {
+                    match dist {
+                        1 => (dim_unsung.max(0.58), 0.0),
+                        2 => (dim_unsung.max(0.38), 2.6),
+                        3 => (dim_unsung.max(0.24), 4.2),
+                        _ => (dim_unsung.max(0.14), 5.8),
+                    }
+                };
+                let target_alpha = (base_alpha + (1.0 - base_alpha) * 0.80 * hover).clamp(0.12, 1.0);
+                let target_blur = base_blur * (1.0 - hover);
+                let eff_alpha = ui.ctx().animate_value_with_time(Id::new(("lyr-alpha", &vid, index)), target_alpha, 0.42);
+                let eff_blur = ui.ctx().animate_value_with_time(Id::new(("lyr-blur", &vid, index)), target_blur, 0.42);
+                let ink = Color32::WHITE.gamma_multiply(eff_alpha);
+
+                let text_pos = if align_center {
+                    pos2(rect.center().x, rect.center().y - galley.size().y * 0.5)
+                } else {
+                    pos2(rect.left() + 4.0, rect.center().y - galley.size().y * 0.5)
+                };
+
+                let active_glow = if current && is_synced { lit } else { 0.0 };
+                paint_lyrics_galley(ui, text_pos, galley, ink, eff_blur, active_glow);
+
+                // Hover timestamp badge on synced lyrics
+                if lyrics.synced && hover > 0.20 {
+                    let ts_str = clock(*start);
+                    ui.painter().text(
+                        pos2(rect.right() - 6.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        ts_str,
+                        sans(11.0),
+                        Color32::from_white_alpha((165.0 * hover) as u8),
+                    );
+                }
+
+                if lyrics.synced {
+                    point_at(&response);
+                    describe(&response, "Click to seek to this line");
+                }
+            }
+
+            ui.add_space(bot_pad);
+        });
+
+    if snap_back {
+        ui.data_mut(|data| {
+            data.insert_temp(scroll_grace_id, 0.0);
+            data.insert_temp(catchup_id, false);
+        });
+    }
+
+    if is_synced {
+        let max_scroll = (scroll_out.content_size.y - body_rect.height()).max(0.0);
+        if (!in_grace_period || snap_back) && !user_scrolled {
+            if let Some(center_y) = active_center_in_content {
+                let target_y = (center_y - body_rect.height() * 0.44).clamp(0.0, max_scroll);
+                let curr_y = ui.data(|d| d.get_temp::<f32>(scroll_anim_id)).unwrap_or(target_y);
+                let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+                let factor = 1.0 - (-dt * 7.5).exp();
+                let next_y = if (target_y - curr_y).abs() < 0.4 {
+                    target_y
+                } else {
+                    curr_y + (target_y - curr_y) * factor
+                };
+                ui.data_mut(|d| d.insert_temp(scroll_anim_id, next_y));
+                if (target_y - next_y).abs() >= 0.4 {
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            ui.data_mut(|d| d.insert_temp(scroll_anim_id, scroll_out.state.offset.y));
         }
-        let current = sung == Some(index);
-        let font = if current { bold(base_sz) } else { medium((base_sz - 4.0).max(12.0)) };
-        let galley = fit(ui, line, font, TEXT, width - 40.0, 4);
-        let (rect, response) = ui.allocate_exact_size(vec2(width, galley.size().y + 14.0), sense);
-        if response.clicked() && lyrics.synced {
-            out.push(Action::Seek(*start));
+    }
+
+    // Floating "Sync to live" pill if user manually scrolled away while playing
+    if is_synced && (in_grace_period || needs_catchup) {
+        let pill_w = 112.0;
+        let pill_rect = Rect::from_center_size(pos2(body_rect.center().x, body_rect.bottom() - 22.0), vec2(pill_w, 28.0));
+        let pill_resp = ui.interact(pill_rect, Id::new("lyr-sync-live"), Sense::click());
+        let p_hov = hover_of(ui, &pill_resp);
+        ui.painter().rect_filled(pill_rect, 14.0, pal_color.lerp_to_gamma(Color32::WHITE, 0.15 * p_hov));
+        let ink = contrast_text_for(pal_color);
+        ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, "Sync to live", bold(11.5), ink);
+        describe(&pill_resp, "Jump back to current lyric line");
+        if pill_resp.clicked() {
             ui.data_mut(|data| {
                 data.insert_temp(scroll_grace_id, 0.0);
-                data.insert_temp(catchup_id, false);
+                data.insert_temp(catchup_id, true);
             });
-            ui.scroll_to_rect(rect, Some(Align::Center));
         }
-        if current && !in_grace_period && (moved || needs_catchup) {
-            ui.scroll_to_rect(rect, Some(Align::Center));
-            ui.data_mut(|data| data.insert_temp(catchup_id, false));
-        }
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let lit = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("lit"), current || !is_synced, 0.25);
-        let hover = hover_of(ui, &response);
-
-        if current {
-            let glow_rect = rect.expand2(vec2(10.0, 2.0));
-            ui.painter().rect_filled(glow_rect, 10.0, pal_color.gamma_multiply(0.14 * lit));
-            ui.painter().rect_stroke(glow_rect, 10.0, Stroke::new(1.2_f32, pal_color.gamma_multiply(0.40 * lit)), StrokeKind::Inside);
-        } else if hover > 0.05 {
-            ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), 8.0, veil(0.04 * hover));
-        }
-
-        let text_x = if align_center {
-            (rect.center().x - galley.size().x * 0.5).max(rect.left() + 10.0)
-        } else if current {
-            rect.left() + 22.0
-        } else {
-            rect.left() + 8.0
-        };
-
-        if current {
-            let dot_x = if align_center { (text_x - 12.0).max(rect.left() + 4.0) } else { rect.left() + 8.0 };
-            ui.painter().circle_filled(pos2(dot_x, rect.center().y), 4.0, pal_color);
-        }
-
-        let ink = if current {
-            Color32::WHITE
-        } else {
-            TEXT.gamma_multiply(dim_unsung + (1.0 - dim_unsung) * 0.6 * hover)
-        };
-        ui.painter().galley_with_override_text_color(pos2(text_x, rect.min.y + 7.0), galley, ink);
-        if lyrics.synced {
-            point_at(&response);
-            describe(&response, "Click to seek to this line");
-        }
-        if response.clicked() {
-            out.push(Action::Seek(*start));
-        }
-    }
-    ui.add_space(12.0);
-    paragraph(ui, &lyrics.source, sans(12.0), FAINT, 2);
-    let next = sung.map_or(0, |index| index + 1);
-    if let (true, Some((start, _))) = (lyrics.synced && app.playing(), lyrics.lines.get(next)) {
-        let wait = start.saturating_sub(position).max(30);
-        ui.ctx().request_repaint_after(Duration::from_millis(wait));
     }
 }
 
@@ -10635,11 +10763,12 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     let shown = entrance(ui, Id::new("now-playing"));
     ui.set_opacity(shown);
     let cover = app.saved.covers.of(item);
-    let column = (area.width() * 0.32).clamp(320.0, 420.0);
-    let stage = Rect::from_min_max(area.min, pos2(area.right() - column - 24.0, area.bottom()));
-    let side = (stage.width() - 96.0).min(stage.height() - 230.0).clamp(120.0, STAGE_ART);
+    let pal_color = app.saved.theme_palette.color();
+    let lyrics = app.saved.lyrics_open;
+    let focus_lyrics = lyrics && app.saved.lyrics_focus_mode;
+
     let tint = |size: f32| app.art.get(ui.ctx(), cover, size).map(|picture| picture.tint);
-    let glow = mood(ui, "stage", tint(side).or_else(|| tint(BAR_ART)), PANEL, 0.46);
+    let glow = mood(ui, "stage", tint(STAGE_ART).or_else(|| tint(BAR_ART)), PANEL, 0.46);
     let mut glow = dimmed(glow, STAGE_LUMINANCE);
     match app.art.get(ui.ctx(), cover, 1.0) {
         Some(blur) => {
@@ -10658,6 +10787,37 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
         out.push(Action::Expand(false));
     }
 
+    if focus_lyrics {
+        // Focus / Cinema Lyrics Stage: compact header + wide centered editorial lyrics
+        let max_w = (area.width() - 120.0).clamp(360.0, 780.0);
+        let top_rect = Rect::from_center_size(pos2(area.center().x, area.top() + 44.0), vec2(max_w, 52.0));
+        let art = Rect::from_min_size(top_rect.min + vec2(0.0, 3.0), Vec2::splat(46.0));
+        artwork(ui, &app.art, cover, art, 8.0);
+        let t_left = art.right() + 14.0;
+        let t_w = (top_rect.width() - 210.0).max(120.0);
+        label(ui, pos2(t_left, top_rect.center().y - 9.0), Align2::LEFT_CENTER, &item.title, bold(16.0), Color32::WHITE, t_w);
+        byline(ui, out, item, Id::new("focus-stage-artist"), pos2(t_left, top_rect.center().y + 10.0), sans(13.0), t_w);
+
+        let split_rect = Rect::from_center_size(pos2(top_rect.right() - 48.0, top_rect.center().y), vec2(92.0, 28.0));
+        if lyrics_mini_pill(ui, split_rect, Id::new("stage-exit-focus"), "Split view", false, pal_color, "Return to Split Stage").clicked() {
+            out.push(Action::SetLyricsFocusMode(false));
+        }
+
+        let body = Rect::from_min_max(pos2(top_rect.left(), top_rect.bottom() + 14.0), pos2(top_rect.right(), area.bottom() - 16.0));
+        let mut list = ui.new_child(UiBuilder::new().id_salt("stage-focus-lyrics").max_rect(body));
+        lyrics_view_mode(app, &mut list, out);
+        return PANEL.lerp_to_gamma(glow, shown);
+    }
+
+    // Rebalanced Split Stage (Reference 1): wide borderless lyrics column when Lyrics tab is active
+    let column = if lyrics {
+        (area.width() * 0.50).clamp(400.0, 680.0)
+    } else {
+        (area.width() * 0.34).clamp(320.0, 440.0)
+    };
+    let stage = Rect::from_min_max(area.min, pos2(area.right() - column - 32.0, area.bottom()));
+    let side = (stage.width() - 96.0).min(stage.height() - 230.0).clamp(120.0, STAGE_ART);
+
     let centered = |text: &str, font: FontId, color: Color32, rows: usize| {
         let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
         job.halign = Align::Center;
@@ -10670,13 +10830,13 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
         ui.painter().layout_job(job)
     };
     let size = match item.title.chars().count() {
-        0..=18 => 54.0,
-        19..=40 => 42.0,
-        _ => 34.0,
+        0..=18 => 48.0,
+        19..=40 => 38.0,
+        _ => 32.0,
     };
     let title = centered(&item.title, display(size), TEXT, 2);
     let artist = centered(&item.subtitle, sans(16.0), MUTED, 1);
-    let block = side + 30.0 + title.size().y + 8.0 + artist.size().y;
+    let block = side + 28.0 + title.size().y + 8.0 + artist.size().y;
     let top = (stage.center().y - block / 2.0).max(stage.top() + 56.0);
     let art = Rect::from_min_size(pos2(stage.center().x - side / 2.0, top), Vec2::splat(side));
     let shadow = Shadow {
@@ -10687,48 +10847,62 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     };
     ui.painter().add(shadow.as_shape(art, 18.0));
     artwork(ui, &app.art, cover, art, 18.0);
-    let below = art.bottom() + 30.0;
+    let below = art.bottom() + 28.0;
     let lower = below + title.size().y + 8.0;
     ui.painter().galley(pos2(stage.center().x, below), title, TEXT);
     let origin = pos2(stage.center().x, lower);
     ui.painter().galley(origin, artist.clone(), MUTED);
     artist_links(ui, out, item, Id::new("stage-artist"), origin, &artist);
 
+    // Open borderless right stage area (Reference 1: no boxed dark container)
     let card = Rect::from_min_max(
-        pos2(stage.right(), area.top() + 24.0),
-        pos2(area.right() - 24.0, area.bottom() - 12.0),
+        pos2(stage.right(), area.top() + 28.0),
+        pos2(area.right() - 32.0, area.bottom() - 16.0),
     );
-    ui.painter().rect_filled(card, 18.0, shade(0.24));
-    let lyrics = app.saved.lyrics_open;
-    let mut at = card.min + vec2(14.0, 14.0);
-    for (text, shows_lyrics) in [("Next up", false), ("Lyrics", true)] {
-        let tab = tab(ui, at, text, lyrics == shows_lyrics);
-        if tab.clicked() {
+    if !lyrics {
+        ui.painter().rect_filled(card, 18.0, shade(0.22));
+    }
+
+    let tab_y = card.top() + 8.0;
+    let mut at = pos2(card.left() + if lyrics { 4.0 } else { 18.0 }, tab_y);
+    for (text, shows_lyrics) in [("UP NEXT", false), ("LYRICS", true)] {
+        let tab_resp = underline_tab(ui, at, Id::new(("stage-tab", text)), text, lyrics == shows_lyrics, Color32::WHITE, false);
+        if tab_resp.clicked() {
             out.push(Action::ShowLyrics(shows_lyrics));
         }
-        at.x = tab.rect.right() + 6.0;
+        at.x = tab_resp.rect.right() + 12.0;
     }
-    let body = Rect::from_min_max(pos2(card.left(), card.top() + 56.0), card.max);
-    let margin = Margin {
-        left: 20,
-        right: 20,
-        top: 6,
-        bottom: 14,
-    };
+
+    if lyrics {
+        let focus_rect = Rect::from_center_size(pos2(card.right() - 14.0, tab_y + 16.0), vec2(26.0, 26.0));
+        if icon_button(ui, focus_rect, Id::new("stage-enter-focus"), icon::ARROWS_OUT_SIMPLE, glyph(15.0), MUTED, "Focus Cinema Lyrics").clicked() {
+            out.push(Action::SetLyricsFocusMode(true));
+        }
+    }
+
+    let body = Rect::from_min_max(pos2(card.left(), card.top() + 52.0), card.max);
     let mut list = ui.new_child(UiBuilder::new().id_salt("stage-card").max_rect(body));
-    egui::ScrollArea::vertical()
-        .id_salt(lyrics)
-        .auto_shrink(false)
-        .show(&mut list, |ui| {
-            Frame::new().inner_margin(margin).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if lyrics {
-                    lyrics_view(app, ui, out);
-                } else if !queue_rows(app, ui, false, out) {
-                    message(ui, icon::QUEUE, "Nothing queued", "Songs you add line up here.");
-                }
+    if lyrics {
+        lyrics_view_mode(app, &mut list, out);
+    } else {
+        let margin = Margin {
+            left: 20,
+            right: 20,
+            top: 6,
+            bottom: 14,
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("stage-queue-scroll")
+            .auto_shrink(false)
+            .show(&mut list, |ui| {
+                Frame::new().inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if !queue_rows(app, ui, false, out) {
+                        message(ui, icon::QUEUE, "Nothing queued", "Songs you add line up here.");
+                    }
+                });
             });
-        });
+    }
     PANEL.lerp_to_gamma(glow, shown)
 }
 
@@ -11017,7 +11191,8 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
             let art = Rect::from_min_size(pos2(deck.left() + 18.0, mid - BAR_ART / 2.0), Vec2::splat(BAR_ART));
             artwork(ui, &app.art, app.saved.covers.of(item), art, 6.0);
             let left = art.right() + 14.0;
-            let width = (deck.center().x - 170.0 - left - 78.0).max(60.0);
+            let center_left = (track_rect.left() - 56.0).min(deck.center().x - 116.0);
+            let width = (center_left - left - 86.0).max(40.0);
             let title = label(
                 ui,
                 pos2(left, mid - 10.0),
@@ -12863,11 +13038,6 @@ pub fn draw_game_hud(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
             render_quick_hud_card(ui, app, &mut actions, rect, false);
         });
     actions
-}
-
-#[allow(dead_code)]
-pub fn draw_game_overlay(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
-    draw_game_hud(app, ctx)
 }
 
 #[cfg(test)]

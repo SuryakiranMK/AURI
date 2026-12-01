@@ -1193,6 +1193,12 @@ pub struct Saved {
     pub lyrics_align_center: bool,
     #[serde(default = "default_lyrics_dim_unsung")]
     pub lyrics_dim_unsung: f32,
+    #[serde(default)]
+    pub lyrics_romanized: bool,
+    #[serde(default)]
+    pub lyrics_focus_mode: bool,
+    #[serde(default)]
+    pub lyrics_offsets: HashMap<String, i64>,
 
     #[serde(default)]
     pub stream_quality: StreamQuality,
@@ -1463,6 +1469,9 @@ impl Default for Saved {
             lyrics_font_size: 24.0,
             lyrics_align_center: true,
             lyrics_dim_unsung: 0.35,
+            lyrics_romanized: false,
+            lyrics_focus_mode: false,
+            lyrics_offsets: HashMap::new(),
             stream_quality: StreamQuality::High,
             crossfade_enabled: false,
             crossfade_secs: 3,
@@ -1570,8 +1579,6 @@ pub enum Action {
     Pin(Item),
     ToggleQueue,
     ToggleSidebar,
-    #[allow(dead_code)]
-    ToggleQueueRetractable,
     ToggleMiniCapsuleRetractable,
     ToggleShuffle,
     CycleRepeat,
@@ -1596,10 +1603,6 @@ pub enum Action {
     RemoveHistoryEntry(usize),
     RemoveRecentSong(String),
     ShowOnDiscord(bool),
-    #[allow(dead_code)]
-    DiscordHeadline(Headline),
-    #[allow(dead_code)]
-    DiscordName(String),
     ToggleMiniMode,
     ToggleLoudness,
     PurgeMemory,
@@ -1648,8 +1651,6 @@ pub enum Action {
     SetMiniGrain(bool),
     SetMiniGrainStrength(f32),
     SetThemePalette(MiniPalette),
-    #[allow(dead_code)]
-    SetThemeBase(ThemeBase),
     SetAmbientGlow(bool),
     SetAmbientArtworkBlur(bool),
     SetSelectionGlow(bool),
@@ -1684,6 +1685,10 @@ pub enum Action {
     SetLyricsFontSize(f32),
     SetLyricsAlignCenter(bool),
     SetLyricsDimUnsung(f32),
+    SetLyricsRomanized(bool),
+    SetLyricsFocusMode(bool),
+    NudgeLyricsOffset(String, i64),
+    RefetchLyrics(bool),
     ClearStats,
     SetStatsPeriod(StatsPeriod),
     #[allow(dead_code)]
@@ -1716,8 +1721,6 @@ pub enum Action {
     ToggleGameMode,
     ExitGameMode,
     ToggleGameOverlay,
-    #[allow(dead_code)]
-    ToggleGameHud,
     ToggleGameHudQueue,
     ClearUpcomingQueue,
     SetAutoGameMode(bool),
@@ -2281,8 +2284,21 @@ impl App {
         });
     }
 
+    fn lyrics_wanted(&self) -> bool {
+        self.expanded && self.saved.lyrics_open
+    }
+
+    fn song_seconds(&self, song: &crate::ytm::Item) -> u64 {
+        let playing_secs = self.player.duration_ms() / 1000;
+        if playing_secs > 0 {
+            playing_secs
+        } else {
+            crate::ytm::parse_duration_secs(&song.duration).unwrap_or(0)
+        }
+    }
+
     fn look_up_lyrics(&mut self) {
-        if !self.expanded || !self.saved.lyrics_open {
+        if !self.lyrics_wanted() {
             return;
         }
         let Some(song) = self.now_playing() else {
@@ -2295,10 +2311,10 @@ impl App {
             self.lyrics = None;
             return;
         }
-        let (song, seconds) = (song.clone(), self.player.duration_ms() / 1000);
+        let (song, seconds, prefer_latin) = (song.clone(), self.song_seconds(&song), self.saved.lyrics_romanized);
         self.lyrics = Some((song.video_id.clone(), Words::Loading));
         self.background(move |yt| {
-            let found = yt.lyrics(&song, seconds);
+            let found = yt.lyrics_with_prefs(&song, seconds, false, prefer_latin);
             Some(Event::Lyrics(song.video_id, found))
         });
     }
@@ -3428,7 +3444,6 @@ impl App {
                 }
             }
             Action::ToggleSidebar => self.saved.sidebar_open ^= true,
-            Action::ToggleQueueRetractable => self.saved.queue_retractable ^= true,
             Action::ToggleMiniCapsuleRetractable => self.saved.mini_capsule_retractable ^= true,
             Action::ToggleShuffle => {
                 self.saved.shuffle ^= true;
@@ -3590,11 +3605,6 @@ impl App {
                 self.saved.discord = shown;
                 self.discord_linked = None;
                 self.discord = shown.then(|| link_discord(&self.sender, &self.ctx));
-            }
-            Action::DiscordHeadline(headline) => self.saved.discord_headline = headline,
-            Action::DiscordName(name) => {
-                self.saved.discord_name = name;
-                self.saved.discord_headline = Headline::Custom;
             }
             Action::ToggleMiniMode => {
                 self.saved.mini_mode = !self.saved.mini_mode;
@@ -3884,9 +3894,6 @@ impl App {
             Action::SetThemePalette(palette) => {
                 self.saved.theme_palette = palette;
             }
-            Action::SetThemeBase(base) => {
-                self.saved.theme_base = base;
-            }
             Action::SetAmbientGlow(v) => {
                 self.saved.ambient_glow = v;
             }
@@ -4073,6 +4080,34 @@ impl App {
             Action::SetLyricsFontSize(sz) => self.saved.lyrics_font_size = sz,
             Action::SetLyricsAlignCenter(v) => self.saved.lyrics_align_center = v,
             Action::SetLyricsDimUnsung(dim) => self.saved.lyrics_dim_unsung = dim,
+            Action::SetLyricsRomanized(romanized) => {
+                self.saved.lyrics_romanized = romanized;
+            }
+            Action::SetLyricsFocusMode(focus) => {
+                self.saved.lyrics_focus_mode = focus;
+            }
+            Action::NudgeLyricsOffset(video_id, delta_ms) => {
+                if delta_ms == 0 {
+                    self.saved.lyrics_offsets.remove(&video_id);
+                } else {
+                    let entry = self.saved.lyrics_offsets.entry(video_id.clone()).or_insert(0);
+                    *entry = (*entry + delta_ms).clamp(-15_000, 15_000);
+                    if *entry == 0 {
+                        self.saved.lyrics_offsets.remove(&video_id);
+                    }
+                }
+            }
+            Action::RefetchLyrics(prefer_lrclib) => {
+                if let Some(song) = self.now_playing().cloned() {
+                    let seconds = self.song_seconds(&song);
+                    let prefer_latin = self.saved.lyrics_romanized;
+                    self.lyrics = Some((song.video_id.clone(), Words::Loading));
+                    self.background(move |yt| {
+                        let found = yt.lyrics_with_prefs(&song, seconds, prefer_lrclib, prefer_latin);
+                        Some(Event::Lyrics(song.video_id, found))
+                    });
+                }
+            }
             Action::ClearStats => {
                 self.saved.stats_total_listen_ms = 0;
                 self.saved.stats_total_plays = 0;
@@ -4313,7 +4348,7 @@ impl App {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 self.notify("Switched to Mini Player Mode");
             }
-            Action::ToggleGameOverlay | Action::ToggleGameHud => {
+            Action::ToggleGameOverlay => {
                 if !self.in_game_mode {
                     self.apply(Action::ToggleGameMode);
                 }
@@ -4708,11 +4743,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Close interception: Close-to-GameMode or Close-to-tray.
-        // OS-level close requests (Alt+F4, taskbar, X button) are intercepted
-        // unless the user chose to really quit (tray Quit).
+        // Close interception: only intercept when "Run in background (system tray) on close" is enabled.
+        // If close_to_tray is OFF, OS/window close must actually exit the app (unless force_quit is false? no, exit!).
         let force_quit = self.force_quit || crate::tray::is_force_quit();
-        if !force_quit && ctx.input(|input| input.viewport().close_requested()) {
+        if !force_quit && ctx.input(|input| input.viewport().close_requested()) && self.saved.close_to_tray {
             if self.saved.close_to_game_mode && (self.playing() || self.player.loading() || self.in_game_mode) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if !self.in_game_mode {
@@ -4720,7 +4754,7 @@ impl eframe::App for App {
                 } else if self.game_overlay_open {
                     self.apply(Action::ToggleGameOverlay);
                 }
-            } else if self.saved.close_to_tray {
+            } else {
                 self.hidden_in_tray = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 crate::tray::hide_main_window_to_tray();
@@ -5330,6 +5364,9 @@ mod tests {
         assert_eq!(saved.lyrics_font_size, 24.0);
         assert!(saved.lyrics_align_center);
         assert_eq!(saved.lyrics_dim_unsung, 0.35);
+        assert!(!saved.lyrics_romanized);
+        assert!(!saved.lyrics_focus_mode);
+        assert!(saved.lyrics_offsets.is_empty());
 
         saved.stats_total_plays += 5;
         saved.stats_total_listen_ms += 120000;
