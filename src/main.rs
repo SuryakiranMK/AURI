@@ -15,6 +15,7 @@ mod sync;
 mod tray;
 mod ui;
 mod update;
+mod wrap;
 mod ytm;
 
 use eframe::egui;

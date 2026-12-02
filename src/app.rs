@@ -565,7 +565,7 @@ pub struct DailyActivity {
     pub hourly_ms: [u32; 24],
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct AlbumStat {
     pub title: String,
     pub artist: String,
@@ -576,7 +576,7 @@ pub struct AlbumStat {
     pub listen_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackStat {
     pub video_id: String,
     pub title: String,
@@ -591,7 +591,7 @@ pub struct TrackStat {
     pub last_played: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtistStat {
     pub artist: String,
     #[serde(default)]
@@ -1184,6 +1184,8 @@ pub struct Saved {
     pub stats_top_artists: Vec<ArtistStat>,
     #[serde(default)]
     pub stats_top_albums: Vec<AlbumStat>,
+    #[serde(default)]
+    pub monthly_wraps: Vec<crate::wrap::MonthlyWrap>,
 
     #[serde(default = "default_true")]
     pub lyrics_synced_mode: bool,
@@ -1465,6 +1467,7 @@ impl Default for Saved {
             stats_top_tracks: Vec::new(),
             stats_top_artists: Vec::new(),
             stats_top_albums: Vec::new(),
+            monthly_wraps: Vec::new(),
             lyrics_synced_mode: true,
             lyrics_font_size: 24.0,
             lyrics_align_center: true,
@@ -1691,6 +1694,13 @@ pub enum Action {
     RefetchLyrics(bool),
     ClearStats,
     SetStatsPeriod(StatsPeriod),
+    SetStatsViewMode(crate::wrap::StatsViewMode),
+    SetWrapMonth(u32),
+    SetWrapYear(u32),
+    OpenWrapStory(crate::wrap::WrapScope),
+    WrapStorySlide(isize),
+    CloseWrapStory,
+    ToggleWrapStoryAudio,
     #[allow(dead_code)]
     SetThemeMode(ThemeMode),
     #[allow(dead_code)]
@@ -1809,6 +1819,12 @@ pub struct DownloadState {
     pub percent: f32,
 }
 
+pub struct PendingPlay {
+    pub item: Item,
+    pub accumulated_ms: u64,
+    pub qualified: bool,
+}
+
 pub struct App {
     ctx: egui::Context,
     yt: Arc<Client>,
@@ -1886,6 +1902,11 @@ pub struct App {
     /// The query the current suggestions belong to (stale replies drop out).
     pub suggestions_query: String,
     pub last_listen_tick: Option<Instant>,
+    pub pending_play: Option<PendingPlay>,
+    pub stats_view_mode: crate::wrap::StatsViewMode,
+    pub wrap_month_key: Option<u32>,
+    pub wrap_year: Option<u32>,
+    pub wrap_story: Option<crate::wrap::WrapStoryState>,
     pub in_game_mode: bool,
     #[allow(dead_code)]
     pub game_hud_visible: bool,
@@ -1947,6 +1968,11 @@ impl App {
                 .map(|item| HistoryEntry { item, played_at: 0 })
                 .collect();
         }
+        crate::wrap::seed_initial_wraps_from_legacy(
+            &mut saved,
+            crate::wrap::unix_secs_now(),
+            crate::wrap::local_utc_offset_secs(),
+        );
         let ctx = cc.egui_ctx.clone();
         let mut player = Player::new(yt.clone(), {
             let ctx = ctx.clone();
@@ -2073,6 +2099,11 @@ impl App {
             suggestions: Vec::new(),
             suggestions_query: String::new(),
             last_listen_tick: None,
+            pending_play: None,
+            stats_view_mode: crate::wrap::StatsViewMode::Overview,
+            wrap_month_key: None,
+            wrap_year: None,
+            wrap_story: None,
             in_game_mode: false,
             game_hud_visible: false,
             game_overlay_open: false,
@@ -2595,102 +2626,54 @@ impl App {
             crate::tray::notify_song(&item.title, &item.subtitle);
         }
         if self.saved.history_enabled {
-            self.record_stat_play(&item);
+            self.pending_play = Some(PendingPlay {
+                item: item.clone(),
+                accumulated_ms: 0,
+                qualified: false,
+            });
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             self.saved.record_play(item, now);
+        } else {
+            self.pending_play = None;
+        }
+    }
+
+    pub fn qualify_pending_play_if_ready(&mut self, force_natural_finish: bool) {
+        if !self.saved.history_enabled {
+            self.pending_play = None;
+            return;
+        }
+        let Some(pending) = self.pending_play.as_mut() else {
+            return;
+        };
+        if pending.qualified {
+            return;
+        }
+        let qualifies = pending.accumulated_ms >= crate::wrap::PLAY_QUALIFY_MS
+            || (force_natural_finish && pending.accumulated_ms >= 2_000);
+        if qualifies {
+            pending.qualified = true;
+            let item = pending.item.clone();
+            self.record_stat_play(&item);
         }
     }
 
     pub fn record_stat_play(&mut self, item: &Item) {
-        self.saved.stats_total_plays += 1;
-        let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => d.as_secs(),
-            Err(_) => 0,
-        };
-        let day_key = (now / 86400) as u32;
-        let hour = ((now / 3600) % 24) as usize;
-        if let Some(day) = self.saved.stats_daily.iter_mut().find(|d| d.day_key == day_key) {
-            day.plays += 1;
-            day.hourly_ms[hour] = day.hourly_ms[hour].saturating_add(1000);
-        } else {
-            let mut hourly_ms = [0u32; 24];
-            hourly_ms[hour] = 1000;
-            self.saved.stats_daily.push(DailyActivity {
-                day_key,
-                listen_ms: 0,
-                plays: 1,
-                hourly_ms,
-            });
-        }
-        let cover_str = self.saved.covers.of(item).to_owned();
-
-        if let Some(pos) = self.saved.stats_top_tracks.iter().position(|t| t.video_id == item.video_id) {
-            self.saved.stats_top_tracks[pos].plays += 1;
-            self.saved.stats_top_tracks[pos].last_played = now;
-            if self.saved.stats_top_tracks[pos].thumb.is_empty() {
-                self.saved.stats_top_tracks[pos].thumb = cover_str.clone();
-            }
-            if self.saved.stats_top_tracks[pos].duration.is_empty() {
-                self.saved.stats_top_tracks[pos].duration = item.duration.clone();
-            }
-        } else {
-            self.saved.stats_top_tracks.push(TrackStat {
-                video_id: item.video_id.clone(),
-                title: item.title.clone(),
-                artist: item.subtitle.clone(),
-                thumb: cover_str.clone(),
-                duration: item.duration.clone(),
-                plays: 1,
-                listen_ms: 0,
-                last_played: now,
-            });
-        }
-        self.saved.stats_top_tracks.sort_by(|a, b| b.plays.cmp(&a.plays));
-        self.saved.stats_top_tracks.truncate(50);
-
-        if !item.subtitle.is_empty() {
-            if let Some(pos) = self.saved.stats_top_artists.iter().position(|a| a.artist == item.subtitle) {
-                self.saved.stats_top_artists[pos].plays += 1;
-                if self.saved.stats_top_artists[pos].thumb.is_empty() {
-                    self.saved.stats_top_artists[pos].thumb = cover_str.clone();
-                }
-            } else {
-                self.saved.stats_top_artists.push(ArtistStat {
-                    artist: item.subtitle.clone(),
-                    thumb: cover_str.clone(),
-                    plays: 1,
-                    listen_ms: 0,
-                });
-            }
-            self.saved.stats_top_artists.sort_by(|a, b| b.plays.cmp(&a.plays));
-            self.saved.stats_top_artists.truncate(30);
-        }
-
-        if !item.extra.is_empty() {
-            let album_name = item.extra.clone();
-            if let Some(pos) = self.saved.stats_top_albums.iter().position(|a| a.title == album_name) {
-                self.saved.stats_top_albums[pos].plays += 1;
-                if self.saved.stats_top_albums[pos].thumb.is_empty() {
-                    self.saved.stats_top_albums[pos].thumb = cover_str;
-                }
-            } else {
-                self.saved.stats_top_albums.push(AlbumStat {
-                    title: album_name,
-                    artist: item.subtitle.clone(),
-                    thumb: cover_str,
-                    plays: 1,
-                    listen_ms: 0,
-                });
-            }
-            self.saved.stats_top_albums.sort_by(|a, b| b.plays.cmp(&a.plays));
-            self.saved.stats_top_albums.truncate(20);
-        }
+        crate::wrap::record_qualified_play(
+            &mut self.saved,
+            item,
+            crate::wrap::unix_secs_now(),
+            crate::wrap::local_utc_offset_secs(),
+        );
     }
 
     fn next(&mut self, automatic: bool) {
+        if automatic {
+            self.qualify_pending_play_if_ready(true);
+        }
         let Some(current) = self.saved.current else { return };
         let mut idx = current + 1;
         while idx < self.saved.queue.len() {
@@ -4115,10 +4098,83 @@ impl App {
                 self.saved.stats_top_artists.clear();
                 self.saved.stats_top_albums.clear();
                 self.saved.stats_daily.clear();
+                self.saved.monthly_wraps.clear();
+                self.pending_play = None;
                 self.notify("Listening statistics reset");
             }
             Action::SetStatsPeriod(period) => {
                 self.saved.stats_filter = period;
+            }
+            Action::SetStatsViewMode(mode) => {
+                self.stats_view_mode = mode;
+            }
+            Action::SetWrapMonth(mk) => {
+                self.wrap_month_key = Some(mk);
+                self.stats_view_mode = crate::wrap::StatsViewMode::Monthly;
+            }
+            Action::SetWrapYear(year) => {
+                self.wrap_year = Some(year);
+                self.stats_view_mode = crate::wrap::StatsViewMode::Yearly;
+            }
+            Action::OpenWrapStory(scope) => {
+                let summary = crate::wrap::compute_wrap_summary(
+                    &self.saved,
+                    scope,
+                    crate::wrap::unix_secs_now(),
+                    crate::wrap::local_utc_offset_secs(),
+                );
+                let items = crate::wrap::top_tracks_as_items(&summary.top_tracks, 10);
+                let mut started_audio = false;
+                if !items.is_empty() && !self.playing() {
+                    self.apply(Action::Play(items, 0));
+                    started_audio = true;
+                }
+                self.wrap_story = Some(crate::wrap::WrapStoryState {
+                    scope,
+                    slide: 0,
+                    muted: false,
+                    started_audio,
+                });
+            }
+            Action::WrapStorySlide(delta) => {
+                if let Some(story) = self.wrap_story.as_mut() {
+                    let next = (story.slide as isize + delta).clamp(0, 5) as usize;
+                    story.slide = next;
+                }
+            }
+            Action::CloseWrapStory => {
+                self.wrap_story = None;
+            }
+            Action::ToggleWrapStoryAudio => {
+                let mut start_scope: Option<crate::wrap::WrapScope> = None;
+                let mut should_pause: Option<bool> = None;
+                if let Some(story) = self.wrap_story.as_mut() {
+                    story.muted = !story.muted;
+                    if story.muted {
+                        should_pause = Some(true);
+                    } else if self.saved.current.is_some() {
+                        should_pause = Some(false);
+                    } else {
+                        start_scope = Some(story.scope);
+                    }
+                }
+                if let Some(paused) = should_pause {
+                    self.player.set_paused(paused);
+                } else if let Some(scope) = start_scope {
+                    let summary = crate::wrap::compute_wrap_summary(
+                        &self.saved,
+                        scope,
+                        crate::wrap::unix_secs_now(),
+                        crate::wrap::local_utc_offset_secs(),
+                    );
+                    let items = crate::wrap::top_tracks_as_items(&summary.top_tracks, 10);
+                    if !items.is_empty() {
+                        self.apply(Action::Play(items, 0));
+                        if let Some(story) = self.wrap_story.as_mut() {
+                            story.started_audio = true;
+                        }
+                    }
+                }
             }
             Action::SetThemeMode(_mode) => {
                 // Light mode is frozen/locked to Dark mode
@@ -4950,47 +5006,25 @@ impl eframe::App for App {
             }
         }
 
-        let item = self.saved.current.and_then(|current| self.saved.queue.get(current));
+        let item = self.saved.current.and_then(|current| self.saved.queue.get(current)).cloned();
         let playing = item.is_some() && !self.player.paused() && self.saved.history_enabled;
         if playing {
             let now = std::time::Instant::now();
             if let Some(prev) = self.last_listen_tick {
                 let delta = now.duration_since(prev).as_millis() as u64;
-                if delta < 2000 {
-                    self.saved.stats_total_listen_ms += delta;
-
-                    let secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-                        Ok(d) => d.as_secs(),
-                        Err(_) => 0,
-                    };
-                    let day_key = (secs / 86400) as u32;
-                    let hour = ((secs / 3600) % 24) as usize;
-                    if let Some(day) = self.saved.stats_daily.iter_mut().find(|d| d.day_key == day_key) {
-                        day.listen_ms += delta;
-                        day.hourly_ms[hour] = day.hourly_ms[hour].saturating_add(delta as u32);
-                    } else {
-                        let mut hourly_ms = [0u32; 24];
-                        hourly_ms[hour] = delta as u32;
-                        self.saved.stats_daily.push(DailyActivity {
-                            day_key,
-                            listen_ms: delta,
-                            plays: 0,
-                            hourly_ms,
-                        });
+                if delta > 0 && delta < 2000 {
+                    if let Some(pending) = self.pending_play.as_mut() {
+                        pending.accumulated_ms = pending.accumulated_ms.saturating_add(delta);
                     }
-
-                    if let Some(it) = item {
-                        if let Some(track) = self.saved.stats_top_tracks.iter_mut().find(|t| t.video_id == it.video_id) {
-                            track.listen_ms += delta;
-                        }
-                        if let Some(art) = self.saved.stats_top_artists.iter_mut().find(|a| a.artist == it.subtitle) {
-                            art.listen_ms += delta;
-                        }
-                        if !it.extra.is_empty() {
-                            if let Some(alb) = self.saved.stats_top_albums.iter_mut().find(|a| a.title == it.extra) {
-                                alb.listen_ms += delta;
-                            }
-                        }
+                    self.qualify_pending_play_if_ready(false);
+                    if let Some(ref it) = item {
+                        crate::wrap::record_listen_tick(
+                            &mut self.saved,
+                            it,
+                            delta,
+                            crate::wrap::unix_secs_now(),
+                            crate::wrap::local_utc_offset_secs(),
+                        );
                     }
                 }
             }
@@ -4998,6 +5032,7 @@ impl eframe::App for App {
         } else {
             self.last_listen_tick = None;
         }
+        let item = item.as_ref();
         crate::tray::set_playing(playing);
         let (position_ms, duration_ms) = (self.player.position_ms(), self.player.duration_ms());
         if let Some(media) = &mut self.media {
@@ -5385,6 +5420,21 @@ mod tests {
         });
         assert_eq!(saved.stats_top_tracks.len(), 1);
         assert_eq!(saved.stats_top_tracks[0].plays, 5);
+
+        let now_ts = (crate::wrap::days_from_civil(2026, 12, 2) as u64) * 86400 + 3600;
+        saved.stats_daily.push(DailyActivity {
+            day_key: (now_ts / 86400) as u32,
+            listen_ms: 180_000,
+            plays: 3,
+            hourly_ms: [0u32; 24],
+        });
+        crate::wrap::seed_initial_wraps_from_legacy(&mut saved, now_ts, 0);
+        assert!(!saved.monthly_wraps.is_empty());
+
+        let legacy_json = r#"{"stats_total_plays": 2}"#;
+        let restored: Saved = serde_json::from_str(legacy_json).expect("legacy json without monthly_wraps");
+        assert!(restored.monthly_wraps.is_empty());
+        assert_eq!(restored.stats_total_plays, 2);
     }
 
     #[test]

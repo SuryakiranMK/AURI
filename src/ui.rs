@@ -850,19 +850,6 @@ fn top_window_bar(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
     }
     tool_right -= 34.0;
 
-    // Settings Gear Icon Button
-    let is_settings = matches!(app.route(), Route::Settings(_));
-    let set_rect = Rect::from_center_size(pos2(tool_right - 14.0, mid), Vec2::splat(28.0));
-    let set_resp = ui.interact(set_rect, Id::new("win-tool-settings"), Sense::click());
-    let set_hov = hover_of(ui, &set_resp);
-    ui.painter().rect_filled(set_rect, 6.0, if is_settings { pal_color.gamma_multiply(0.18) } else { veil(0.04 * set_hov) });
-    ui.painter().text(set_rect.center(), Align2::CENTER_CENTER, icon::GEAR_SIX, solid(16.0), if is_settings || set_hov > 0.1 { pal_color } else { m_color });
-    topbar_tooltip(&set_resp, "Settings");
-    if set_resp.clicked() {
-        out.push(Action::SetSettingsTab(SettingsTab::General));
-    }
-    tool_right -= 34.0;
-
     // Audio Output Source Selector Button & Flyout
     let cur_dev_name = app.player.device_name();
     let dev_icon = device_icon(cur_dev_name.as_deref());
@@ -1986,7 +1973,12 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
             .show(ctx, |ui| { player_bar(app, ui, &mut out); });
     }
     let mut frame = p_col;
-    if app.expanded && app.now_playing().is_some() {
+    if let Some(story) = app.wrap_story.clone() {
+        frame = egui::CentralPanel::default()
+            .frame(plain(p_col))
+            .show(ctx, |ui| wrap_story_stage(app, ui, &story, &mut out))
+            .inner;
+    } else if app.expanded && app.now_playing().is_some() {
         frame = egui::CentralPanel::default()
             .frame(plain(p_col))
             .show(ctx, |ui| now_playing(app, ui, &mut out))
@@ -4119,6 +4111,8 @@ fn home_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, home_load
     }
     ui.add_space(22.0);
 
+    draw_scheduled_wrap_banner(ui, cx, saved, 0.0, width, pal_color, is_light, true);
+
     if (active_filter.is_empty() || active_filter.eq_ignore_ascii_case("All")) && !saved.recent.is_empty() {
         let (cards_count, card_w) = columns(width, CARD_MIN, CARD_GAP);
         let shown = saved.recent.len().min(cards_count.max(1));
@@ -4995,6 +4989,9 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         ref pages,
         ref suggestions,
         ref suggestions_query,
+        stats_view_mode,
+        wrap_month_key,
+        wrap_year,
         ..
     } = *app;
 
@@ -5052,7 +5049,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                     home_page_view(ui, &mut cx, saved, pages.get(&Route::Home));
                 }
                 Route::Browse(_) => page(ui, &mut cx, pages.get(&route), &saved.pinned, None),
-                Route::Stats => stats_view(ui, &mut cx, saved),
+                Route::Stats => stats_view(ui, &mut cx, saved, stats_view_mode, wrap_month_key, wrap_year),
             }
         });
     });
@@ -8418,111 +8415,87 @@ fn nav_item(ui: &mut Ui, symbol: &str, text: &str, active: bool, trailing: &str,
     response
 }
 
-fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
-    let full = ui.available_width();
-    let pad = 24.0;
-    let width = (full - 2.0 * pad).max(640.0);
-    let is_light = saved.theme_mode == ThemeMode::Light;
+fn stats_pill_button(ui: &Ui, rect: Rect, id: Id, sym: Option<&str>, text: &str, active: bool, accent: Color32, light: bool) -> Response {
+    stats_pill_button_sized(ui, rect, id, sym, text, active, accent, light, 12.0)
+}
+
+fn stats_pill_button_sized(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    sym: Option<&str>,
+    text: &str,
+    active: bool,
+    accent: Color32,
+    light: bool,
+    font_sz: f32,
+) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let hov = hover_of(ui, &resp);
+    let t_color = if light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    if active {
+        let active_text_col = contrast_text_for(accent);
+        ui.painter().rect_filled(rect, rect.height() * 0.5, accent);
+        if active_text_col != Color32::WHITE {
+            ui.painter().rect_stroke(rect, rect.height() * 0.5, Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 170)), StrokeKind::Inside);
+        }
+        if let Some(s) = sym {
+            ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER, s, solid(font_sz + 0.5), active_text_col);
+            ui.painter().text(pos2(rect.center().x + 7.0, rect.center().y), Align2::CENTER_CENTER, text, bold(font_sz), active_text_col);
+        } else {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, bold(font_sz), active_text_col);
+        }
+    } else {
+        ui.painter().rect_filled(rect, rect.height() * 0.5, veil(0.05 + 0.04 * hov));
+        ui.painter().rect_stroke(rect, rect.height() * 0.5, Stroke::new(1.0_f32, veil(0.08 + 0.06 * hov)), StrokeKind::Inside);
+        let ink = if hov > 0.1 { t_color } else { m_color };
+        if let Some(s) = sym {
+            ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER, s, glyph(font_sz + 0.5), accent);
+            ui.painter().text(pos2(rect.center().x + 7.0, rect.center().y), Align2::CENTER_CENTER, text, medium(font_sz), ink);
+        } else {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, medium(font_sz), ink);
+        }
+    }
+    describe(&resp, text);
+    resp
+}
+
+fn daypart_summary(daypart_ms: &[u64; 4]) -> (u32, u32, u32, u32, u32, &'static str, &'static str, &'static str) {
+    let sum = (daypart_ms[0] + daypart_ms[1] + daypart_ms[2] + daypart_ms[3]).max(1);
+    let pct_m = ((daypart_ms[0] * 100) / sum) as u32;
+    let pct_a = ((daypart_ms[1] * 100) / sum) as u32;
+    let pct_e = ((daypart_ms[2] * 100) / sum) as u32;
+    let pct_n = if daypart_ms.iter().sum::<u64>() > 0 {
+        100u32.saturating_sub(pct_m + pct_a + pct_e)
+    } else {
+        0
+    };
+    let (top_pct, top_label, persona_title, persona_desc) = if daypart_ms.iter().sum::<u64>() == 0 {
+        (0, "Anytime", "Everyday listener", "Play more tracks to reveal your listening personality.")
+    } else if pct_m >= pct_a && pct_m >= pct_e && pct_m >= pct_n && pct_m > 0 {
+        (pct_m, "Morning", "Morning listener", "You listen most between 6 AM and 12 PM.")
+    } else if pct_a >= pct_e && pct_a >= pct_n && pct_a > 0 {
+        (pct_a, "Afternoon", "Afternoon listener", "You listen most between 12 PM and 5 PM.")
+    } else if pct_e >= pct_n && pct_e > 0 {
+        (pct_e, "Evening", "Evening listener", "You listen most between 5 PM and 9 PM.")
+    } else {
+        (pct_n, "Night", "Night owl", "You listen most between 9 PM and 6 AM.")
+    };
+    (pct_m, pct_a, pct_e, pct_n, top_pct, top_label, persona_title, persona_desc)
+}
+
+fn draw_metric_cards_row(ui: &mut Ui, full: f32, pad: f32, width: f32, summary: &crate::wrap::WrapSummary, pal_color: Color32, is_light: bool) {
     let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
     let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
-    let pal_color = saved.theme_palette.color();
-
-    ui.add_space(8.0);
-
-    // 1. Header (Image 2): "Listening stats" on left, Filter Pills on right
-    let (head_rect, _) = ui.allocate_exact_size(vec2(full, 48.0), Sense::hover());
-    let title_pos = pos2(head_rect.left() + pad, head_rect.center().y);
-    label(ui, title_pos, Align2::LEFT_CENTER, "Listening stats", bold(28.0), t_color, 250.0);
-
-    // Time Filter Pills: [ 7 days ] [ 30 days ] [ 12 months ] [ All time ]
-    let filter_pills = [
-        (crate::app::StatsPeriod::SevenDays, "7 days"),
-        (crate::app::StatsPeriod::ThirtyDays, "30 days"),
-        (crate::app::StatsPeriod::TwelveMonths, "12 months"),
-        (crate::app::StatsPeriod::AllTime, "All time"),
-    ];
-    let pill_right = head_rect.left() + pad + width;
-    let total_pills_w = 4.0 * 76.0 + 3.0 * 6.0;
-    let mut pill_x = pill_right - total_pills_w;
-    for (period, name) in filter_pills {
-        let is_cur = saved.stats_filter == period;
-        let pill_rect = Rect::from_min_size(pos2(pill_x, head_rect.center().y - 14.0), vec2(76.0, 28.0));
-        let resp = ui.interact(pill_rect, Id::new(("stat-period-pill", name)), Sense::click());
-        let hov = hover_of(ui, &resp);
-
-        if is_cur {
-            let active_text_col = contrast_text_for(pal_color);
-            ui.painter().rect_filled(pill_rect, 14.0, pal_color);
-            if active_text_col != Color32::WHITE {
-                ui.painter().rect_stroke(pill_rect, 14.0, Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 170)), StrokeKind::Inside);
-            }
-            ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, name, bold(12.0), active_text_col);
-        } else {
-            ui.painter().rect_filled(pill_rect, 14.0, veil(0.05 + 0.04 * hov));
-            ui.painter().rect_stroke(pill_rect, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
-            ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, name, medium(12.0), if hov > 0.1 { t_color } else { m_color });
-        }
-        if resp.clicked() {
-            cx.out.push(Action::SetStatsPeriod(period));
-        }
-        pill_x += 76.0 + 6.0;
-    }
-    ui.add_space(16.0);
-
-    // 2. Giant Stat Display (Image 2): "7 m" or "12 h 45 m" or "0 m"
-    let total_ms = saved.stats_total_listen_ms;
-    let total_secs = total_ms / 1000;
-    let hours = total_secs / 3600;
-    let mins = (total_secs % 3600) / 60;
-    let (stat_row, _) = ui.allocate_exact_size(vec2(full, 68.0), Sense::hover());
-    let row_left = stat_row.left() + pad;
-
-    let (num_str, unit_str) = if hours > 0 {
-        (format!("{hours} h {mins}"), "m")
-    } else {
-        (format!("{mins}"), "m")
-    };
-    let num_galley = ui.painter().layout_no_wrap(num_str.clone(), bold(56.0), t_color);
-    let num_w = num_galley.rect.width();
-    ui.painter().galley(pos2(row_left, stat_row.top() + 4.0), num_galley, t_color);
-    ui.painter().text(pos2(row_left + num_w + 6.0, stat_row.bottom() - 14.0), Align2::LEFT_BOTTOM, unit_str, sans(24.0), m_color);
-
-    let sub_text = format!("listened {}", saved.stats_filter.subtitle_period());
-    let (sub_row, _) = ui.allocate_exact_size(vec2(full, 22.0), Sense::hover());
-    label(ui, pos2(sub_row.left() + pad, sub_row.center().y), Align2::LEFT_CENTER, &sub_text, sans(13.5), m_color, width);
-    ui.add_space(20.0);
-
-    // 3. Four Key Metric Cards in a row (Image 2): Plays, Songs, Artists, Day streak
     let card_w = (width - 18.0) / 4.0;
     let (cards_row, _) = ui.allocate_exact_size(vec2(full, 82.0), Sense::hover());
-    let unique_songs = saved.stats_top_tracks.len();
-    let unique_artists = saved.stats_top_artists.len();
-
-    let day_streak = {
-        let secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => d.as_secs(),
-            Err(_) => 0,
-        };
-        let cur_day = (secs / 86400) as u32;
-        let mut streak = 0;
-        let mut check_day = cur_day;
-        while saved.stats_daily.iter().any(|d| d.day_key == check_day && (d.plays > 0 || d.listen_ms > 0)) {
-            streak += 1;
-            if check_day == 0 { break; }
-            check_day -= 1;
-        }
-        if streak == 0 && saved.stats_total_plays > 0 {
-            1
-        } else {
-            streak
-        }
-    };
 
     let metric_cards = [
-        (icon::PLAY_CIRCLE, "Plays", saved.stats_total_plays.to_string(), Some("total".to_string())),
-        (icon::MUSIC_NOTE, "Songs", unique_songs.to_string(), Some("tracks".to_string())),
-        (icon::USER, "Artists", unique_artists.to_string(), Some("artists".to_string())),
-        (icon::FIRE, "Day streak", day_streak.to_string(), Some("days".to_string())),
+        (icon::PLAY_CIRCLE, "Plays", summary.total_plays.to_string(), Some("qualified".to_owned())),
+        (icon::MUSIC_NOTE, "Songs", summary.unique_songs.to_string(), Some("unique".to_owned())),
+        (icon::USER, "Artists", summary.unique_artists.to_string(), Some("artists".to_owned())),
+        (icon::FIRE, "Day streak", summary.current_streak_days.to_string(), Some(format!("best: {}d", summary.longest_streak_days))),
     ];
 
     for (i, &(sym, m_label, ref val_str, ref sub_opt)) in metric_cards.iter().enumerate() {
@@ -8548,82 +8521,76 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
             }
         }
     }
-    ui.add_space(26.0);
+}
 
-    // 4. Listening Activity Bar Chart (Image 2)
+fn draw_activity_chart(ui: &mut Ui, full: f32, pad: f32, width: f32, summary: &crate::wrap::WrapSummary, pal_color: Color32, is_light: bool) {
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+
     let (act_head, _) = ui.allocate_exact_size(vec2(full, 30.0), Sense::hover());
     let act_left = act_head.left() + pad;
     ui.painter().text(pos2(act_left + 10.0, act_head.center().y), Align2::CENTER_CENTER, icon::CHART_BAR, glyph(16.0), pal_color);
     label(ui, pos2(act_left + 26.0, act_head.center().y), Align2::LEFT_CENTER, "Listening activity", bold(18.0), t_color, 250.0);
 
     let (stat_sub, _) = ui.allocate_exact_size(vec2(full, 24.0), Sense::hover());
-    let avg_mins = (total_secs / 60) / 30.max(1);
-    let busiest = saved.stats_daily.iter().max_by_key(|d| d.listen_ms);
-    let busiest_str = if let Some(b) = busiest {
-        let b_mins = (b.listen_ms / 1000 / 60).max(1);
-        format!("Today · {b_mins} min")
-    } else if total_ms > 0 {
-        format!("Today · {} min", (total_secs / 60).max(1))
-    } else {
-        "None yet".to_string()
-    };
-    label(ui, pos2(act_left + 4.0, stat_sub.center().y), Align2::LEFT_CENTER, &format!("Daily average: {avg_mins} min    Busiest day: {busiest_str}"), sans(12.0), m_color, width);
+    label(
+        ui,
+        pos2(act_left + 4.0, stat_sub.center().y),
+        Align2::LEFT_CENTER,
+        &format!("Daily average: {} min    Busiest day: {}", summary.avg_daily_mins, summary.busiest_date_label),
+        sans(12.0),
+        m_color,
+        width,
+    );
     ui.add_space(10.0);
 
+    let bars = &summary.daily_bars;
+    if bars.is_empty() {
+        return;
+    }
     let chart_h = 170.0;
     let (chart_box, _) = ui.allocate_exact_size(vec2(full, chart_h), Sense::hover());
     let c_rect = Rect::from_min_size(pos2(chart_box.left() + pad, chart_box.top()), vec2(width, chart_h));
-
-    let num_bars = match saved.stats_filter {
-        crate::app::StatsPeriod::SevenDays => 7,
-        crate::app::StatsPeriod::ThirtyDays | crate::app::StatsPeriod::AllTime => 30,
-        crate::app::StatsPeriod::TwelveMonths => 12,
-    };
+    let num_bars = bars.len();
     let bar_spacing = 3.0;
     let bar_w = ((width - (num_bars as f32 - 1.0) * bar_spacing) / num_bars as f32).max(6.0);
     let baseline_y = c_rect.bottom() - 24.0;
     let max_chart_h = chart_h - 45.0;
 
     ui.painter().hline(c_rect.x_range(), baseline_y, Stroke::new(1.0_f32, veil(0.08)));
+    let max_bar_ms = bars.iter().map(|b| b.listen_ms).max().unwrap_or(1).max(60_000);
+    let label_step = if num_bars <= 12 { 1 } else { 5 };
 
-    let cur_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let cur_day_key = (cur_secs / 86400) as u32;
-    let max_day_ms = saved.stats_daily.iter().map(|d| d.listen_ms).max().unwrap_or(1).max(60000);
-
-    for idx in 0..num_bars {
-        let day_offset = (num_bars - 1 - idx) as u32;
-        let target_day = cur_day_key.saturating_sub(day_offset);
-        let day_act = saved.stats_daily.iter().find(|d| d.day_key == target_day);
-        let listen_ms = day_act.map_or(0, |d| d.listen_ms);
-        let plays = day_act.map_or(0, |d| d.plays);
-
+    for (idx, bar) in bars.iter().enumerate() {
         let bar_x = c_rect.left() + idx as f32 * (bar_w + bar_spacing);
-        let frac = if max_day_ms > 0 { (listen_ms as f32 / max_day_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let bar_h = if listen_ms > 0 { (frac * max_chart_h).max(6.0) } else { 2.0 };
+        let frac = (bar.listen_ms as f32 / max_bar_ms as f32).clamp(0.0, 1.0);
+        let bar_h = if bar.listen_ms > 0 { (frac * max_chart_h).max(6.0) } else { 2.0 };
         let b_rect = Rect::from_min_max(pos2(bar_x, baseline_y - bar_h), pos2(bar_x + bar_w, baseline_y));
 
-        let resp = ui.interact(b_rect.expand(2.0), Id::new(("stat-bar", idx)), Sense::hover());
+        let resp = ui.interact(b_rect.expand(2.0), Id::new(("stat-bar", summary.title.as_str(), idx)), Sense::hover());
         let hov = hover_of(ui, &resp);
 
-        if listen_ms > 0 {
+        if bar.listen_ms > 0 {
             let col = pal_color.lerp_to_gamma(Color32::WHITE, 0.25 * hov);
             ui.painter().rect_filled(b_rect, eframe::egui::CornerRadius { nw: 3, ne: 3, se: 0, sw: 0 }, col);
             if hov > 0.05 {
-                let mins = (listen_ms / 1000 / 60).max(1);
-                describe(&resp, &format!("{mins} min played ({plays} songs)"));
+                let mins = (bar.listen_ms / 60_000).max(1);
+                describe(&resp, &format!("{} · {mins} min ({} plays)", bar.tooltip_date, bar.plays));
             }
         } else {
             ui.painter().rect_filled(b_rect, eframe::egui::CornerRadius { nw: 1, ne: 1, se: 0, sw: 0 }, veil(0.06));
         }
 
-        if idx % 5 == 0 || idx == num_bars - 1 {
-            let date_label = format!("Day {}", idx + 1);
-            ui.painter().text(pos2(bar_x + bar_w / 2.0, baseline_y + 12.0), Align2::CENTER_CENTER, date_label, sans(10.0), m_color);
+        if idx % label_step == 0 || idx == num_bars - 1 {
+            ui.painter().text(pos2(bar_x + bar_w / 2.0, baseline_y + 12.0), Align2::CENTER_CENTER, &bar.label, sans(10.0), m_color);
         }
     }
-    ui.add_space(28.0);
+}
 
-    // 5. Two Column: Left Top Artists, Right Top Songs (Image 2)
+fn draw_top_artists_and_tracks(ui: &mut Ui, cx: &mut Cx, full: f32, pad: f32, width: f32, summary: &crate::wrap::WrapSummary, pal_color: Color32, is_light: bool) {
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+
     let col_w = (width - 24.0) / 2.0;
     let (col_row, _) = ui.allocate_exact_size(vec2(full, 390.0), Sense::hover());
     let left_x = col_row.left() + pad;
@@ -8633,20 +8600,19 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     ui.painter().text(pos2(left_x + 10.0, col_row.top() + 12.0), Align2::CENTER_CENTER, icon::USER, glyph(16.0), pal_color);
     label(ui, pos2(left_x + 24.0, col_row.top() + 12.0), Align2::LEFT_CENTER, "Top artists", bold(18.0), t_color, col_w - 30.0);
 
-    if saved.stats_top_artists.is_empty() {
+    if summary.top_artists.is_empty() {
         let empty_rect = Rect::from_min_size(pos2(left_x, col_row.top() + 32.0), vec2(col_w, 160.0));
         ui.painter().rect_filled(empty_rect, 12.0, veil(0.03));
-        label(ui, empty_rect.center(), Align2::CENTER_CENTER, "No artist history yet. Start playing songs!", sans(12.0), m_color, col_w - 20.0);
+        label(ui, empty_rect.center(), Align2::CENTER_CENTER, "No artist history in this period yet.", sans(12.0), m_color, col_w - 20.0);
     } else {
-        let top_art = &saved.stats_top_artists[0];
+        let top_art = &summary.top_artists[0];
         let hero_rect = Rect::from_min_size(pos2(left_x, col_row.top() + 32.0), vec2(col_w, 172.0));
         ui.painter().rect_filled(hero_rect, 14.0, veil(0.04));
         ui.painter().rect_stroke(hero_rect, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
 
         let disc_center = pos2(hero_rect.left() + 78.0, hero_rect.center().y);
-        let cover_str = &top_art.thumb;
-        if !cover_str.is_empty() {
-            rotating_circular_artwork(ui, cx.art, cover_str, disc_center, 50.0, 0.0, pal_color);
+        if !top_art.thumb.is_empty() {
+            rotating_circular_artwork(ui, cx.art, &top_art.thumb, disc_center, 50.0, 0.0, pal_color);
         } else {
             ui.painter().circle_filled(disc_center, 50.0, veil(0.08));
             ui.painter().text(disc_center, Align2::CENTER_CENTER, icon::USER, glyph(42.0), pal_color);
@@ -8656,17 +8622,16 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
         let info_w = col_w - 156.0;
         ui.painter().text(pos2(info_x, hero_rect.top() + 40.0), Align2::LEFT_CENTER, "01", bold(14.0), pal_color);
         label(ui, pos2(info_x, hero_rect.top() + 64.0), Align2::LEFT_CENTER, &top_art.artist, bold(18.0), t_color, info_w);
-        let mins = (top_art.listen_ms / 60000).max(1);
-        let sub_art = format!("{mins} min · {} plays", top_art.plays);
-        label(ui, pos2(info_x, hero_rect.top() + 90.0), Align2::LEFT_CENTER, &sub_art, sans(13.0), m_color, info_w);
-        let share_pct = if total_ms > 0 { ((top_art.listen_ms * 100) / total_ms).min(100) } else { 100 };
+        let mins = (top_art.listen_ms / 60_000).max(1);
+        label(ui, pos2(info_x, hero_rect.top() + 90.0), Align2::LEFT_CENTER, &format!("{mins} min · {} plays", top_art.plays), sans(13.0), m_color, info_w);
+        let denom = summary.total_listen_ms.max(top_art.listen_ms).max(1);
+        let share_pct = ((top_art.listen_ms * 100) / denom).clamp(1, 100);
         label(ui, pos2(info_x, hero_rect.top() + 114.0), Align2::LEFT_CENTER, &format!("{share_pct}% of your listening"), sans(12.0), m_color, info_w);
 
         let mut row_y = hero_rect.bottom() + 14.0;
-        for (idx, art) in saved.stats_top_artists.iter().enumerate().skip(1).take(2) {
+        for (idx, art) in summary.top_artists.iter().enumerate().skip(1).take(2) {
             let a_row = Rect::from_min_size(pos2(left_x, row_y), vec2(col_w, 54.0));
-            let rank_str = format!("{:02}", idx + 1);
-            ui.painter().text(pos2(a_row.left() + 10.0, a_row.center().y), Align2::LEFT_CENTER, rank_str, medium(13.0), m_color);
+            ui.painter().text(pos2(a_row.left() + 10.0, a_row.center().y), Align2::LEFT_CENTER, format!("{:02}", idx + 1), medium(13.0), m_color);
 
             let a_disc = pos2(a_row.left() + 54.0, a_row.center().y);
             if !art.thumb.is_empty() {
@@ -8685,7 +8650,7 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
             let p_frac = (art.listen_ms as f32 / top_ms as f32).clamp(0.05, 1.0);
             ui.painter().rect_filled(Rect::from_min_size(p_track.min, vec2(p_track.width() * p_frac, 4.0)), 2.0, pal_color);
 
-            let art_mins = (art.listen_ms / 60000).max(1);
+            let art_mins = (art.listen_ms / 60_000).max(1);
             ui.painter().text(pos2(a_row.right() - 8.0, a_row.center().y), Align2::RIGHT_CENTER, format!("{art_mins} min"), sans(12.0), m_color);
 
             row_y += 66.0;
@@ -8696,15 +8661,15 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     ui.painter().text(pos2(right_x + 10.0, col_row.top() + 12.0), Align2::CENTER_CENTER, icon::MUSIC_NOTE, glyph(16.0), pal_color);
     label(ui, pos2(right_x + 24.0, col_row.top() + 12.0), Align2::LEFT_CENTER, "Top songs", bold(18.0), t_color, col_w - 30.0);
 
-    if saved.stats_top_tracks.is_empty() {
+    if summary.top_tracks.is_empty() {
         let empty_rect = Rect::from_min_size(pos2(right_x, col_row.top() + 32.0), vec2(col_w, 160.0));
         ui.painter().rect_filled(empty_rect, 12.0, veil(0.03));
-        label(ui, empty_rect.center(), Align2::CENTER_CENTER, "No songs played yet. Tracks will rank here!", sans(12.0), m_color, col_w - 20.0);
+        label(ui, empty_rect.center(), Align2::CENTER_CENTER, "No songs played in this period yet.", sans(12.0), m_color, col_w - 20.0);
     } else {
         let mut s_row_y = col_row.top() + 32.0;
-        for (idx, song) in saved.stats_top_tracks.iter().take(5).enumerate() {
+        for (idx, song) in summary.top_tracks.iter().take(5).enumerate() {
             let s_rect = Rect::from_min_size(pos2(right_x, s_row_y), vec2(col_w, 56.0));
-            let resp = ui.interact(s_rect, Id::new(("top-song-row", idx)), Sense::click());
+            let resp = ui.interact(s_rect, Id::new(("top-song-row", summary.title.as_str(), idx)), Sense::click());
             let hov = hover_of(ui, &resp);
 
             if hov > 0.05 {
@@ -8726,101 +8691,67 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
             label(ui, pos2(text_x, s_rect.center().y + 10.0), Align2::LEFT_CENTER, &song.artist, sans(12.0), m_color, col_w - 190.0);
 
             ui.painter().text(pos2(s_rect.right() - 60.0, s_rect.center().y), Align2::RIGHT_CENTER, format!("{} plays", song.plays), sans(11.5), m_color);
-
             let dur_str = if !song.duration.is_empty() { &song.duration } else { "3:20" };
             ui.painter().text(pos2(s_rect.right() - 8.0, s_rect.center().y), Align2::RIGHT_CENTER, dur_str, sans(11.5), m_color);
 
             if resp.clicked() {
-                cx.out.push(Action::Play(
-                    vec![Item {
-                        title: song.title.clone(),
-                        subtitle: song.artist.clone(),
-                        thumb: song.thumb.clone(),
-                        duration: song.duration.clone(),
-                        video_id: song.video_id.clone(),
-                        ..Default::default()
-                    }],
-                    0,
-                ));
+                let items = crate::wrap::top_tracks_as_items(&summary.top_tracks, 25);
+                cx.out.push(Action::Play(items, idx));
             }
             s_row_y += 62.0;
         }
     }
-    ui.add_space(28.0);
+}
 
-    // 6. Top Albums Section (Image 3)
-    if !saved.stats_top_albums.is_empty() {
-        let (alb_head, _) = ui.allocate_exact_size(vec2(full, 30.0), Sense::hover());
-        let alb_left = alb_head.left() + pad;
-        ui.painter().text(pos2(alb_left + 10.0, alb_head.center().y), Align2::CENTER_CENTER, icon::DISC, glyph(16.0), pal_color);
-        label(ui, pos2(alb_left + 24.0, alb_head.center().y), Align2::LEFT_CENTER, "Top albums", bold(18.0), t_color, width);
-        ui.add_space(10.0);
-
-        let (shelf_row, _) = ui.allocate_exact_size(vec2(full, 180.0), Sense::hover());
-        let alb_card_w = 140.0;
-        let mut alb_x = shelf_row.left() + pad;
-        for (a_idx, alb) in saved.stats_top_albums.iter().take(5).enumerate() {
-            let a_card = Rect::from_min_size(pos2(alb_x, shelf_row.top()), vec2(alb_card_w, 175.0));
-            let a_resp = ui.interact(a_card, Id::new(("top-alb-card", a_idx)), Sense::click());
-            let a_hov = hover_of(ui, &a_resp);
-
-            let art_rect = Rect::from_min_size(a_card.min, vec2(alb_card_w, alb_card_w));
-            artwork(ui, cx.art, &alb.thumb, art_rect, 10.0);
-            if a_hov > 0.1 {
-                ui.painter().rect_filled(art_rect, 10.0, shade(0.35));
-                ui.painter().circle_filled(art_rect.center(), 18.0, pal_color);
-                ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::PLAY, glyph(16.0), Color32::WHITE);
-            }
-            label(ui, pos2(a_card.left(), art_rect.bottom() + 10.0), Align2::LEFT_CENTER, &alb.title, medium(12.5), t_color, alb_card_w);
-            label(ui, pos2(a_card.left(), art_rect.bottom() + 24.0), Align2::LEFT_CENTER, &alb.artist, sans(11.0), m_color, alb_card_w);
-
-            alb_x += alb_card_w + 14.0;
-        }
-        ui.add_space(24.0);
+fn draw_top_albums_shelf(ui: &mut Ui, cx: &mut Cx, full: f32, pad: f32, width: f32, summary: &crate::wrap::WrapSummary, pal_color: Color32, is_light: bool) {
+    if summary.top_albums.is_empty() {
+        return;
     }
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
 
-    // 7. "When you listen" - Donut Chart & Heatmap (Image 4)
+    let (alb_head, _) = ui.allocate_exact_size(vec2(full, 30.0), Sense::hover());
+    let alb_left = alb_head.left() + pad;
+    ui.painter().text(pos2(alb_left + 10.0, alb_head.center().y), Align2::CENTER_CENTER, icon::DISC, glyph(16.0), pal_color);
+    label(ui, pos2(alb_left + 24.0, alb_head.center().y), Align2::LEFT_CENTER, "Top albums", bold(18.0), t_color, width);
+    ui.add_space(10.0);
+
+    let (shelf_row, _) = ui.allocate_exact_size(vec2(full, 180.0), Sense::hover());
+    let alb_card_w = 140.0;
+    let mut alb_x = shelf_row.left() + pad;
+    for (a_idx, alb) in summary.top_albums.iter().take(5).enumerate() {
+        let a_card = Rect::from_min_size(pos2(alb_x, shelf_row.top()), vec2(alb_card_w, 175.0));
+        let a_resp = ui.interact(a_card, Id::new(("top-alb-card", summary.title.as_str(), a_idx)), Sense::click());
+        let a_hov = hover_of(ui, &a_resp);
+
+        let art_rect = Rect::from_min_size(a_card.min, vec2(alb_card_w, alb_card_w));
+        artwork(ui, cx.art, &alb.thumb, art_rect, 10.0);
+        if a_hov > 0.1 {
+            ui.painter().rect_filled(art_rect, 10.0, shade(0.35));
+            ui.painter().circle_filled(art_rect.center(), 18.0, pal_color);
+            ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::PLAY, glyph(16.0), Color32::WHITE);
+        }
+        label(ui, pos2(a_card.left(), art_rect.bottom() + 10.0), Align2::LEFT_CENTER, &alb.title, medium(12.5), t_color, alb_card_w);
+        label(ui, pos2(a_card.left(), art_rect.bottom() + 24.0), Align2::LEFT_CENTER, &alb.artist, sans(11.0), m_color, alb_card_w);
+        if a_resp.clicked() {
+            cx.out.push(Action::Go(Route::Search(format!("{} {}", alb.title, alb.artist))));
+        }
+        alb_x += alb_card_w + 14.0;
+    }
+    ui.add_space(24.0);
+}
+
+fn draw_daypart_and_heatmap(ui: &mut Ui, full: f32, pad: f32, width: f32, summary: &crate::wrap::WrapSummary, pal_color: Color32, is_light: bool) {
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+
     let (listen_head, _) = ui.allocate_exact_size(vec2(full, 30.0), Sense::hover());
     let listen_left = listen_head.left() + pad;
     ui.painter().text(pos2(listen_left + 10.0, listen_head.center().y), Align2::CENTER_CENTER, icon::CLOCK, glyph(16.0), pal_color);
     label(ui, pos2(listen_left + 24.0, listen_head.center().y), Align2::LEFT_CENTER, "When you listen", bold(18.0), t_color, width);
     ui.add_space(10.0);
 
-    let (m_ms, a_ms, e_ms, n_ms) = {
-        let mut m = 0u64;
-        let mut a = 0u64;
-        let mut e = 0u64;
-        let mut n = 0u64;
-        for d in &saved.stats_daily {
-            for h in 0..24 {
-                let ms = d.hourly_ms[h] as u64;
-                if h >= 6 && h < 12 { m += ms; }
-                else if h >= 12 && h < 17 { a += ms; }
-                else if h >= 17 && h < 21 { e += ms; }
-                else { n += ms; }
-            }
-        }
-        (m, a, e, n)
-    };
-    let sum_daypart = (m_ms + a_ms + e_ms + n_ms).max(1);
-    let pct_m = ((m_ms * 100) / sum_daypart) as u32;
-    let pct_a = ((a_ms * 100) / sum_daypart) as u32;
-    let pct_e = ((e_ms * 100) / sum_daypart) as u32;
-    let pct_n = (100u32).saturating_sub(pct_m + pct_a + pct_e);
-
-    let (top_pct, top_label, persona_title, persona_desc) = {
-        if pct_m >= pct_a && pct_m >= pct_e && pct_m >= pct_n && pct_m > 0 {
-            (pct_m, "Morning", "Morning listener", "You listen most between 6 AM and 12 PM.")
-        } else if pct_a >= pct_e && pct_a >= pct_n && pct_a > 0 {
-            (pct_a, "Afternoon", "Afternoon listener", "You listen most between 12 PM and 5 PM.")
-        } else if pct_e >= pct_n && pct_e > 0 {
-            (pct_e, "Evening", "Evening listener", "You listen most between 5 PM and 9 PM.")
-        } else if pct_n > 0 {
-            (pct_n, "Night", "Night owl", "You listen most between 9 PM and 6 AM.")
-        } else {
-            (0, "Anytime", "Everyday listener", "Play more tracks to reveal your listening personality.")
-        }
-    };
+    let (pct_m, pct_a, pct_e, pct_n, top_pct, top_label, persona_title, persona_desc) = daypart_summary(&summary.daypart_ms);
 
     let card_height = 310.0;
     let (container, _) = ui.allocate_exact_size(vec2(full, card_height), Sense::hover());
@@ -8830,7 +8761,6 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     let donut_rect = Rect::from_min_size(pos2(container.left() + pad, container.top()), vec2(donut_w, card_height));
     let heat_rect = Rect::from_min_size(pos2(donut_rect.right() + 20.0, container.top()), vec2(heatmap_w, card_height));
 
-    // Left Card: Donut Chart Container (Image 3)
     ui.painter().rect_filled(donut_rect, 14.0, veil(0.04));
     ui.painter().rect_stroke(donut_rect, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
 
@@ -8848,13 +8778,7 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
 
     if top_pct > 0 {
         let mut cur_angle = -std::f32::consts::FRAC_PI_2;
-        let dayparts = [
-            (pct_m, col_m),
-            (pct_a, col_a),
-            (pct_e, col_e),
-            (pct_n, col_n),
-        ];
-        for (pct, col) in dayparts {
+        for (pct, col) in [(pct_m, col_m), (pct_a, col_a), (pct_e, col_e), (pct_n, col_n)] {
             if pct == 0 { continue; }
             let sweep = (pct as f32 / 100.0) * std::f32::consts::TAU;
             let steps = (sweep * 16.0).max(4.0) as usize;
@@ -8882,13 +8806,11 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     let col1_x = donut_rect.left() + 28.0;
     let col2_x = donut_rect.left() + donut_w * 0.52;
     let leg_col_w = donut_w * 0.44;
-
     let draw_legend_item = |ui: &Ui, center_x: f32, y: f32, col: Color32, name: &str, pct: u32| {
         ui.painter().circle_filled(pos2(center_x, y), 4.5, col);
         ui.painter().text(pos2(center_x + 12.0, y), Align2::LEFT_CENTER, name, sans(12.0), m_color);
         ui.painter().text(pos2(center_x + leg_col_w - 10.0, y), Align2::RIGHT_CENTER, format!("{pct}%"), medium(12.0), t_color);
     };
-
     draw_legend_item(ui, col1_x, leg_y, col_m, "Morning", pct_m);
     draw_legend_item(ui, col2_x, leg_y, col_a, "Afternoon", pct_a);
     draw_legend_item(ui, col1_x, leg_y + 24.0, col_e, "Evening", pct_e);
@@ -8899,16 +8821,16 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     label(ui, pos2(col1_x + 18.0, badge_y), Align2::LEFT_CENTER, persona_title, bold(12.5), t_color, donut_w - 50.0);
     label(ui, pos2(col1_x, badge_y + 16.0), Align2::LEFT_CENTER, persona_desc, sans(10.5), m_color, donut_w - 40.0);
 
-    // Right Card: Weekly Activity Heatmap (Image 4)
+    // Right Card: Weekly Activity Heatmap (now showing REAL busiest day & hour!)
     ui.painter().rect_filled(heat_rect, 14.0, veil(0.04));
     ui.painter().rect_stroke(heat_rect, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
 
     let heat_info_y = heat_rect.top() + 20.0;
     label(ui, pos2(heat_rect.left() + 24.0, heat_info_y), Align2::LEFT_CENTER, "Busiest day of the week", sans(11.5), m_color, 160.0);
-    label(ui, pos2(heat_rect.left() + 24.0, heat_info_y + 16.0), Align2::LEFT_CENTER, "Sunday", bold(13.5), t_color, 160.0);
+    label(ui, pos2(heat_rect.left() + 24.0, heat_info_y + 16.0), Align2::LEFT_CENTER, &summary.busiest_weekday, bold(13.5), t_color, 160.0);
 
     label(ui, pos2(heat_rect.left() + 180.0, heat_info_y), Align2::LEFT_CENTER, "Busiest hour", sans(11.5), m_color, 160.0);
-    label(ui, pos2(heat_rect.left() + 180.0, heat_info_y + 16.0), Align2::LEFT_CENTER, "12 PM", bold(13.5), t_color, 160.0);
+    label(ui, pos2(heat_rect.left() + 180.0, heat_info_y + 16.0), Align2::LEFT_CENTER, &summary.busiest_hour_label, bold(13.5), t_color, 160.0);
 
     let grid_top = heat_rect.top() + 66.0;
     let grid_left = heat_rect.left() + 54.0;
@@ -8918,15 +8840,13 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     let cell_h = 16.0;
 
     let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let max_cell_ms = {
-        let mut m = 0u32;
-        for d in &saved.stats_daily {
-            for h in 0..24 {
-                m = m.max(d.hourly_ms[h]);
-            }
-        }
-        m.max(60000)
-    };
+    let max_cell_ms = summary
+        .hourly_heatmap
+        .iter()
+        .flat_map(|row| row.iter().copied())
+        .max()
+        .unwrap_or(0)
+        .max(60_000);
 
     for (d_idx, d_name) in day_names.iter().enumerate() {
         let row_y = grid_top + d_idx as f32 * (cell_h + cell_gap);
@@ -8938,19 +8858,14 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
             let cell_resp = ui.interact(cell_rect, Id::new(("heat-cell", d_idx, h)), Sense::hover());
             let cell_hov = hover_of(ui, &cell_resp);
 
-            let cell_ms: u32 = saved.stats_daily.iter()
-                .filter(|d| (d.day_key % 7) as usize == (d_idx + 3) % 7)
-                .map(|d| d.hourly_ms[h])
-                .sum();
-
+            let cell_ms = summary.hourly_heatmap[d_idx][h];
             if cell_ms > 0 {
                 let frac = (cell_ms as f32 / max_cell_ms as f32).clamp(0.25, 1.0);
                 let col = pal_color.gamma_multiply(frac).lerp_to_gamma(Color32::WHITE, 0.20 * cell_hov);
                 ui.painter().rect_filled(cell_rect, 2.0, col);
                 if cell_hov > 0.05 {
-                    let hour_label = if h == 0 { "12 AM".to_string() } else if h < 12 { format!("{h} AM") } else if h == 12 { "12 PM".to_string() } else { format!("{} PM", h - 12) };
-                    let mins = (cell_ms / 60000).max(1);
-                    describe(&cell_resp, &format!("{d_name} {hour_label} · {mins} min played"));
+                    let mins = (cell_ms / 60_000).max(1);
+                    describe(&cell_resp, &format!("{d_name} {} · {mins} min played", crate::wrap::format_hour(h)));
                 }
             } else {
                 ui.painter().rect_filled(cell_rect, 2.0, veil(0.04 + 0.04 * cell_hov));
@@ -8959,8 +8874,7 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
     }
 
     let hours_y = grid_top + 7.0 * (cell_h + cell_gap) + 12.0;
-    let mark_hours = [(0, "12 AM"), (6, "6 AM"), (12, "12 PM"), (18, "6 PM")];
-    for &(h, label_str) in &mark_hours {
+    for &(h, label_str) in &[(0, "12 AM"), (6, "6 AM"), (12, "12 PM"), (18, "6 PM")] {
         let x = grid_left + h as f32 * (cell_w + cell_gap);
         ui.painter().text(pos2(x, hours_y), Align2::LEFT_CENTER, label_str, sans(10.5), m_color);
     }
@@ -8974,25 +8888,1769 @@ fn stats_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved) {
         ui.painter().rect_filled(Rect::from_min_size(pos2(sw_x, legend_y - 4.0), vec2(8.0, 8.0)), 2.0, sw_col);
     }
     ui.painter().text(pos2(leg_right, legend_y), Align2::LEFT_CENTER, "More", sans(10.5), m_color);
-    ui.add_space(28.0);
+}
 
-    // 8. Bottom Footer (Image 4)
-    let (foot_row, _) = ui.allocate_exact_size(vec2(full, 36.0), Sense::hover());
-    let f_left = foot_row.left() + pad;
-    let f_right = f_left + width;
-    ui.painter().text(pos2(f_left, foot_row.center().y), Align2::LEFT_CENTER, "Counted on this device from what you play in AURI. Nothing is sent anywhere.", sans(11.5), m_color);
-
-    let clear_btn_rect = Rect::from_center_size(pos2(f_right - 80.0, foot_row.center().y), vec2(150.0, 28.0));
-    let cl_resp = ui.interact(clear_btn_rect, Id::new("stat-clear-history-btn"), Sense::click());
-    let cl_hov = hover_of(ui, &cl_resp);
-    ui.painter().rect_filled(clear_btn_rect, 6.0, veil(0.04 + 0.05 * cl_hov));
-    let cl_col = if cl_hov > 0.1 { Color32::from_rgb(244, 63, 94) } else { m_color };
-    ui.painter().text(pos2(clear_btn_rect.left() + 14.0, clear_btn_rect.center().y), Align2::CENTER_CENTER, icon::TRASH, glyph(13.0), cl_col);
-    label(ui, pos2(clear_btn_rect.left() + 26.0, clear_btn_rect.center().y), Align2::LEFT_CENTER, "Clear listening history", sans(11.5), cl_col, 120.0);
-    if cl_resp.clicked() {
-        cx.out.push(Action::ClearStats);
+fn draw_wrap_footer_cta(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    full: f32,
+    pad: f32,
+    width: f32,
+    scope: crate::wrap::WrapScope,
+    title: &str,
+    pal_color: Color32,
+    is_light: bool,
+) {
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    ui.add_space(12.0);
+    let (cta_row, _) = ui.allocate_exact_size(vec2(full, 64.0), Sense::hover());
+    let cta_rect = Rect::from_min_size(pos2(cta_row.left() + pad, cta_row.top()), vec2(width, 58.0));
+    ui.painter().rect_filled(cta_rect, 14.0, veil(0.04));
+    ui.painter().rect_stroke(cta_rect, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+    label(
+        ui,
+        pos2(cta_rect.left() + 20.0, cta_rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        title,
+        bold(14.5),
+        t_color,
+        (width - 230.0).max(140.0),
+    );
+    label(
+        ui,
+        pos2(cta_rect.left() + 20.0, cta_rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        "Experience animated highlights, top tracks & listening evolution",
+        sans(11.5),
+        m_color,
+        (width - 230.0).max(140.0),
+    );
+    let btn_rect = Rect::from_min_size(pos2(cta_rect.right() - 186.0, cta_rect.center().y - 16.0), vec2(168.0, 32.0));
+    if stats_pill_button(ui, btn_rect, Id::new(("wrap-footer-play", title)), Some(icon::PLAY), "Play Interactive Wrap", true, pal_color, is_light).clicked() {
+        cx.out.push(Action::OpenWrapStory(scope));
     }
-    ui.add_space(40.0);
+    ui.add_space(16.0);
+}
+
+fn wrap_bento_view(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    saved: &crate::app::Saved,
+    full: f32,
+    pad: f32,
+    width: f32,
+    summary: &crate::wrap::WrapSummary,
+    scope: crate::wrap::WrapScope,
+    pal_color: Color32,
+    is_light: bool,
+) {
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+
+    ui.add_space(10.0);
+
+    // 1. Hero Summary Card (Obsidian Glass + Ambient #1 Cover Backdrop)
+    let (hero_row, _) = ui.allocate_exact_size(vec2(full, 156.0), Sense::hover());
+    let hero_rect = Rect::from_min_size(pos2(hero_row.left() + pad, hero_row.top()), vec2(width, 152.0));
+    if let Some(top_track) = summary.top_tracks.first() {
+        if let Some(blur_pic) = cx.art.get(ui.ctx(), &top_track.thumb, 1.0) {
+            egui::Image::from_texture((blur_pic.id, hero_rect.size()))
+                .corner_radius(16.0)
+                .tint(Color32::from_rgba_unmultiplied(120, 120, 130, 56))
+                .paint_at(ui, hero_rect);
+        }
+    }
+    ui.painter().rect_filled(hero_rect, 16.0, Color32::from_rgba_unmultiplied(12, 13, 18, 185));
+    ui.painter().rect_stroke(hero_rect, 16.0, Stroke::new(1.0_f32, veil(0.10)), StrokeKind::Inside);
+
+    let (_, _, _, _, _, _, persona_title, _) = daypart_summary(&summary.daypart_ms);
+    let hl = hero_rect.left() + 26.0;
+    ui.painter().text(pos2(hl, hero_rect.top() + 28.0), Align2::LEFT_CENTER, &summary.subtitle.to_uppercase(), bold(11.0), pal_color);
+    let duration_txt = crate::wrap::format_listen_duration(summary.total_listen_ms);
+    label(ui, pos2(hl, hero_rect.top() + 68.0), Align2::LEFT_CENTER, &duration_txt, bold(44.0), t_color, width * 0.55);
+    label(
+        ui,
+        pos2(hl, hero_rect.bottom() - 32.0),
+        Align2::LEFT_CENTER,
+        &format!(
+            "{} plays · {} songs · {} artists · {} active days · {}",
+            summary.total_plays, summary.unique_songs, summary.unique_artists, summary.active_days, persona_title
+        ),
+        sans(13.0),
+        m_color,
+        width * 0.72,
+    );
+
+    // Discovery vs Comfort badge on right inside hero
+    let disc_rect = Rect::from_min_size(pos2(hero_rect.right() - 216.0, hero_rect.top() + 28.0), vec2(190.0, 96.0));
+    ui.painter().rect_filled(disc_rect, 12.0, veil(0.05));
+    ui.painter().rect_stroke(disc_rect, 12.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+    ui.painter().text(pos2(disc_rect.left() + 16.0, disc_rect.top() + 22.0), Align2::LEFT_CENTER, "DISCOVERY RATIO", bold(10.0), pal_color);
+    ui.painter().text(pos2(disc_rect.left() + 16.0, disc_rect.top() + 52.0), Align2::LEFT_CENTER, format!("{}% fresh", summary.discovery_pct), bold(22.0), t_color);
+    label(
+        ui,
+        pos2(disc_rect.left() + 16.0, disc_rect.bottom() - 18.0),
+        Align2::LEFT_CENTER,
+        &format!("{} new tracks · {} artists", summary.new_tracks_count, summary.new_artists_count),
+        sans(11.0),
+        m_color,
+        162.0,
+    );
+
+    ui.add_space(18.0);
+
+    // 3. #1 Anthem & #1 Artist Highlight Pair
+    if let Some(top_track) = summary.top_tracks.first() {
+        let pair_w = (width - 18.0) / 2.0;
+        let (pair_row, _) = ui.allocate_exact_size(vec2(full, 140.0), Sense::hover());
+        let left_card = Rect::from_min_size(pos2(pair_row.left() + pad, pair_row.top()), vec2(pair_w, 136.0));
+        let right_card = Rect::from_min_size(pos2(left_card.right() + 18.0, pair_row.top()), vec2(pair_w, 136.0));
+
+        // Left: #1 Anthem
+        let ant_resp = ui.interact(left_card, Id::new("wrap-num1-song"), Sense::click());
+        let ant_hov = hover_of(ui, &ant_resp);
+        ui.painter().rect_filled(left_card, 14.0, veil(0.04 + 0.03 * ant_hov));
+        ui.painter().rect_stroke(left_card, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+        let art_rect = Rect::from_min_size(pos2(left_card.left() + 18.0, left_card.center().y - 46.0), Vec2::splat(92.0));
+        artwork(ui, cx.art, &top_track.thumb, art_rect, 10.0);
+        if ant_hov > 0.1 {
+            ui.painter().rect_filled(art_rect, 10.0, shade(0.4));
+            ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::PLAY, glyph(22.0), Color32::WHITE);
+        }
+        let tx = art_rect.right() + 16.0;
+        let tw = pair_w - 142.0;
+        ui.painter().text(pos2(tx, left_card.top() + 30.0), Align2::LEFT_CENTER, "#1 ANTHEM", bold(11.0), pal_color);
+        label(ui, pos2(tx, left_card.top() + 56.0), Align2::LEFT_CENTER, &top_track.title, bold(18.0), t_color, tw);
+        label(ui, pos2(tx, left_card.top() + 80.0), Align2::LEFT_CENTER, &top_track.artist, sans(13.0), m_color, tw);
+        let t_mins = (top_track.listen_ms / 60_000).max(1);
+        label(ui, pos2(tx, left_card.bottom() - 24.0), Align2::LEFT_CENTER, &format!("{t_mins} min · {} plays", top_track.plays), sans(11.5), m_color, tw);
+        if ant_resp.clicked() {
+            let items = crate::wrap::top_tracks_as_items(&summary.top_tracks, 25);
+            cx.out.push(Action::Play(items, 0));
+        }
+
+        // Right: #1 Artist
+        ui.painter().rect_filled(right_card, 14.0, veil(0.04));
+        ui.painter().rect_stroke(right_card, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+        if let Some(top_artist) = summary.top_artists.first() {
+            let disc_c = pos2(right_card.left() + 64.0, right_card.center().y);
+            if !top_artist.thumb.is_empty() {
+                rotating_circular_artwork(ui, cx.art, &top_artist.thumb, disc_c, 44.0, 0.0, pal_color);
+            } else {
+                ui.painter().circle_filled(disc_c, 44.0, veil(0.08));
+                ui.painter().text(disc_c, Align2::CENTER_CENTER, icon::USER, glyph(32.0), pal_color);
+            }
+            let ax = right_card.left() + 126.0;
+            let aw = pair_w - 142.0;
+            ui.painter().text(pos2(ax, right_card.top() + 30.0), Align2::LEFT_CENTER, "#1 ARTIST", bold(11.0), pal_color);
+            label(ui, pos2(ax, right_card.top() + 56.0), Align2::LEFT_CENTER, &top_artist.artist, bold(18.0), t_color, aw);
+            let denom = summary.total_listen_ms.max(top_artist.listen_ms).max(1);
+            let pct = ((top_artist.listen_ms * 100) / denom).clamp(1, 100);
+            let a_mins = (top_artist.listen_ms / 60_000).max(1);
+            label(ui, pos2(ax, right_card.top() + 80.0), Align2::LEFT_CENTER, &format!("{pct}% of your listening · {a_mins} min"), sans(13.0), m_color, aw);
+            let fav_song = summary
+                .top_tracks
+                .iter()
+                .find(|t| t.artist == top_artist.artist)
+                .map(|t| format!("Top track: {}", t.title))
+                .unwrap_or_else(|| format!("{} plays", top_artist.plays));
+            label(ui, pos2(ax, right_card.bottom() - 24.0), Align2::LEFT_CENTER, &fav_song, sans(11.5), m_color, aw);
+        }
+        ui.add_space(20.0);
+    }
+
+    // 4. 12-Month Evolution Strip (Yearly Wrap mode)
+    if let crate::wrap::WrapScope::Year(year) = scope {
+        if !summary.monthly_peaks.is_empty() {
+            let (ev_head, _) = ui.allocate_exact_size(vec2(full, 28.0), Sense::hover());
+            let el = ev_head.left() + pad;
+            ui.painter().text(pos2(el + 10.0, ev_head.center().y), Align2::CENTER_CENTER, icon::CHART_BAR, glyph(15.0), pal_color);
+            label(ui, pos2(el + 24.0, ev_head.center().y), Align2::LEFT_CENTER, &format!("{year} Monthly Evolution"), bold(18.0), t_color, width);
+            ui.add_space(8.0);
+
+            let (ev_row, _) = ui.allocate_exact_size(vec2(full, 152.0), Sense::hover());
+            let strip_rect = Rect::from_min_size(pos2(ev_row.left() + pad, ev_row.top()), vec2(width, 148.0));
+            ui.painter().rect_filled(strip_rect, 14.0, veil(0.04));
+            ui.painter().rect_stroke(strip_rect, 14.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+
+            let max_m_ms = summary.monthly_peaks.iter().map(|m| m.listen_ms).max().unwrap_or(1).max(60_000);
+            let col_step = (width - 32.0) / 12.0;
+            for (idx, peak) in summary.monthly_peaks.iter().enumerate() {
+                let cx_m = strip_rect.left() + 16.0 + idx as f32 * col_step + col_step * 0.5;
+                let col_rect = Rect::from_center_size(pos2(cx_m, strip_rect.center().y), vec2((col_step - 6.0).max(20.0), 132.0));
+                let m_resp = ui.interact(col_rect, Id::new(("yr-evo-col", year, idx)), Sense::click());
+                let m_hov = hover_of(ui, &m_resp);
+
+                let base_y = strip_rect.bottom() - 28.0;
+                let max_h = 62.0_f32;
+                let h = if peak.listen_ms > 0 { ((peak.listen_ms as f32 / max_m_ms as f32) * max_h).max(10.0) } else { 3.0 };
+                let bar_w = (col_step * 0.42).clamp(12.0, 28.0);
+                let b_rect = Rect::from_min_max(pos2(cx_m - bar_w * 0.5, base_y - h), pos2(cx_m + bar_w * 0.5, base_y));
+                let bar_col = if peak.listen_ms > 0 { pal_color.lerp_to_gamma(Color32::WHITE, 0.25 * m_hov) } else { veil(0.08) };
+                ui.painter().rect_filled(b_rect, 4.0, bar_col);
+
+                if !peak.thumb.is_empty() && peak.listen_ms > 0 {
+                    let mini_art = Rect::from_center_size(pos2(cx_m, strip_rect.top() + 26.0), Vec2::splat(26.0));
+                    artwork(ui, cx.art, &peak.thumb, mini_art, 5.0);
+                }
+
+                ui.painter().text(
+                    pos2(cx_m, strip_rect.bottom() - 12.0),
+                    Align2::CENTER_CENTER,
+                    crate::wrap::month_short(peak.month),
+                    sans(11.0),
+                    if peak.listen_ms > 0 { t_color } else { m_color },
+                );
+
+                if peak.listen_ms > 0 {
+                    let mins = (peak.listen_ms / 60_000).max(1);
+                    let tip = if !peak.top_track.is_empty() && !peak.top_artist.is_empty() {
+                        format!(
+                            "{} {year} · {mins} min · {} plays · Top: {} — {}",
+                            crate::wrap::month_name(peak.month),
+                            peak.plays,
+                            peak.top_track,
+                            peak.top_artist
+                        )
+                    } else if !peak.top_artist.is_empty() {
+                        format!(
+                            "{} {year} · {mins} min · {} plays · Top: {}",
+                            crate::wrap::month_name(peak.month),
+                            peak.plays,
+                            peak.top_artist
+                        )
+                    } else {
+                        format!("{} {year} · {mins} min · {} plays", crate::wrap::month_name(peak.month), peak.plays)
+                    };
+                    describe(&m_resp, &tip);
+                    if m_resp.clicked() {
+                        cx.out.push(Action::SetWrapMonth(year * 100 + peak.month));
+                    }
+                }
+            }
+            ui.add_space(22.0);
+        }
+    }
+
+    draw_metric_cards_row(ui, full, pad, width, summary, pal_color, is_light);
+    ui.add_space(24.0);
+    draw_top_artists_and_tracks(ui, cx, full, pad, width, summary, pal_color, is_light);
+    ui.add_space(24.0);
+    draw_top_albums_shelf(ui, cx, full, pad, width, summary, pal_color, is_light);
+    draw_daypart_and_heatmap(ui, full, pad, width, summary, pal_color, is_light);
+    let _ = saved;
+    if summary.total_plays > 0 || summary.total_listen_ms > 0 {
+        draw_wrap_footer_cta(
+            ui,
+            cx,
+            full,
+            pad,
+            width,
+            scope,
+            &format!("Ready to relive {}?", summary.title),
+            pal_color,
+            is_light,
+        );
+    }
+    ui.add_space(32.0);
+}
+
+fn ease_out_stagger(elapsed: f32, delay: f32, dur: f32) -> f32 {
+    let p = ((elapsed - delay) / dur).clamp(0.0, 1.0);
+    let inv = 1.0 - p;
+    1.0 - inv * inv * inv
+}
+
+fn circular_artwork(
+    ui: &Ui,
+    art: &Art,
+    url: &str,
+    center: Pos2,
+    radius: f32,
+    tint: Color32,
+    rim: Stroke,
+    fallback_icon: &str,
+) {
+    if !url.is_empty() {
+        if let Some(picture) = art.get(ui.ctx(), url, (radius * 2.0).max(24.0)) {
+            let segments = 28;
+            let mut mesh = egui::Mesh::with_texture(picture.id);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center,
+                uv: pos2(0.5, 0.5),
+                color: tint,
+            });
+            for i in 0..segments {
+                let th = i as f32 * std::f32::consts::TAU / segments as f32;
+                let (s, c) = th.sin_cos();
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pos2(center.x + radius * c, center.y + radius * s),
+                    uv: pos2(0.5 + 0.5 * c, 0.5 + 0.5 * s),
+                    color: tint,
+                });
+            }
+            for i in 1..segments {
+                mesh.indices.extend_from_slice(&[0, i as u32, (i + 1) as u32]);
+            }
+            mesh.indices.extend_from_slice(&[0, segments as u32, 1]);
+            ui.painter().add(Shape::mesh(mesh));
+            if rim.width > 0.0 {
+                ui.painter().circle_stroke(center, radius, rim);
+            }
+            return;
+        }
+    }
+    let a = tint.a() as f32 / 255.0;
+    ui.painter().circle_filled(center, radius, veil(0.08 * a));
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        fallback_icon,
+        glyph((radius * 0.85).clamp(11.0, 28.0)),
+        tint,
+    );
+    if rim.width > 0.0 {
+        ui.painter().circle_stroke(center, radius, rim);
+    }
+}
+
+fn rotated_artwork_quad(
+    ui: &Ui,
+    art: &Art,
+    url: &str,
+    center: Pos2,
+    size: f32,
+    angle: f32,
+    tint: Color32,
+    border: Stroke,
+) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let Some(picture) = art.get(ui.ctx(), url, size.max(32.0)) else {
+        return false;
+    };
+    let half = size * 0.5;
+    let (sa, ca) = angle.sin_cos();
+    let corners = [
+        (vec2(-half, -half), pos2(0.0, 0.0)),
+        (vec2(half, -half), pos2(1.0, 0.0)),
+        (vec2(half, half), pos2(1.0, 1.0)),
+        (vec2(-half, half), pos2(0.0, 1.0)),
+    ];
+    let mut mesh = egui::Mesh::with_texture(picture.id);
+    let mut ring = Vec::with_capacity(5);
+    for (local, uv) in corners {
+        let p = pos2(
+            center.x + local.x * ca - local.y * sa,
+            center.y + local.x * sa + local.y * ca,
+        );
+        ring.push(p);
+        mesh.vertices.push(egui::epaint::Vertex { pos: p, uv, color: tint });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    ui.painter().add(Shape::mesh(mesh));
+    if border.width > 0.0 {
+        ring.push(ring[0]);
+        ui.painter().add(Shape::Path(eframe::epaint::PathShape {
+            points: ring,
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: border.into(),
+        }));
+    }
+    true
+}
+
+fn paint_vinyl_disc(painter: &Painter, center: Pos2, radius: f32, angle: f32, pal_color: Color32, alpha: f32) {
+    let body = Color32::from_rgba_unmultiplied(16, 17, 22, (235.0 * alpha) as u8);
+    painter.circle_filled(center, radius, body);
+    painter.circle_stroke(center, radius, Stroke::new(1.5_f32, veil(0.22 * alpha)));
+    for f in [0.84_f32, 0.68, 0.52] {
+        painter.circle_stroke(center, radius * f, Stroke::new(1.0_f32, veil(0.10 * alpha)));
+    }
+    // Rotating light sheen arc on vinyl
+    for k in 0..2 {
+        let base_th = angle + k as f32 * std::f32::consts::PI;
+        let pts: Vec<Pos2> = (0..=8)
+            .map(|s| {
+                let th = base_th + s as f32 * 0.09;
+                pos2(center.x + radius * 0.76 * th.cos(), center.y + radius * 0.76 * th.sin())
+            })
+            .collect();
+        painter.add(Shape::Path(eframe::epaint::PathShape {
+            points: pts,
+            closed: false,
+            fill: Color32::TRANSPARENT,
+            stroke: Stroke::new(2.0_f32, Color32::from_white_alpha((32.0 * alpha) as u8)).into(),
+        }));
+    }
+    // Spinning accent center label
+    painter.circle_filled(center, radius * 0.30, pal_color.gamma_multiply(0.92 * alpha));
+    let hole_pos = pos2(
+        center.x + (radius * 0.16) * (angle * 1.0).cos(),
+        center.y + (radius * 0.16) * (angle * 1.0).sin(),
+    );
+    painter.circle_filled(hole_pos, (radius * 0.05).max(2.0), Color32::from_black_alpha((120.0 * alpha) as u8));
+    painter.circle_filled(center, (radius * 0.08).max(3.5), Color32::from_rgb(10, 11, 14));
+}
+
+fn paint_harmonic_waves(painter: &Painter, area: Rect, now: f64, pal_color: Color32, bg_tint: Color32) {
+    let layers = [
+        (0.76_f32, 18.0_f32, 0.011_f32, 0.9_f64, pal_color, 0.16_f32, 1.6_f32),
+        (0.81_f32, 24.0_f32, 0.008_f32, -1.2_f64, bg_tint, 0.14_f32, 1.4_f32),
+        (0.24_f32, 15.0_f32, 0.010_f32, 0.7_f64, pal_color, 0.11_f32, 1.2_f32),
+    ];
+    let steps = 48usize;
+    for (y_frac, amp, freq, spd, col, alpha, thick) in layers {
+        let base_y = area.top() + area.height() * y_frac;
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let u = i as f32 / steps as f32;
+                let x = area.left() + area.width() * u;
+                let phase = x * freq + now as f32 * spd as f32;
+                let envelope = (u * std::f32::consts::PI).sin();
+                let y = base_y + (phase.sin() + 0.45 * (phase * 1.8).cos()) * amp * (0.45 + 0.55 * envelope);
+                pos2(x, y)
+            })
+            .collect();
+        painter.add(Shape::Path(eframe::epaint::PathShape {
+            points: pts,
+            closed: false,
+            fill: Color32::TRANSPARENT,
+            stroke: Stroke::new(thick, col.gamma_multiply(alpha)).into(),
+        }));
+    }
+}
+
+fn paint_floating_music_icons(
+    painter: &Painter,
+    area: Rect,
+    now: f64,
+    pal_color: Color32,
+    bg_tint: Color32,
+    celebration: bool,
+) {
+    let sprites: [(&str, bool, f32, f32, f32, f32, f32); 14] = [
+        (icon::MUSIC_NOTES, false, 0.09, 0.22, 20.0, 0.52, 0.22),
+        (icon::SPARKLE, true, 0.16, 0.72, 18.0, 0.75, 0.24),
+        (icon::VINYL_RECORD, false, 0.89, 0.20, 24.0, 0.44, 0.20),
+        (icon::HEADPHONES, false, 0.84, 0.78, 20.0, 0.58, 0.20),
+        (icon::STAR_FOUR, true, 0.23, 0.18, 14.0, 0.90, 0.22),
+        (icon::HEART, true, 0.78, 0.34, 16.0, 0.66, 0.20),
+        (icon::MUSIC_NOTE, false, 0.12, 0.48, 22.0, 0.62, 0.21),
+        (icon::SHOOTING_STAR, false, 0.91, 0.52, 20.0, 0.48, 0.20),
+        (icon::WAVEFORM, false, 0.26, 0.86, 18.0, 0.56, 0.18),
+        (icon::DISC, false, 0.74, 0.86, 19.0, 0.50, 0.18),
+        (icon::CROWN, true, 0.07, 0.80, 17.0, 0.42, 0.18),
+        (icon::MICROPHONE_STAGE, false, 0.93, 0.36, 18.0, 0.47, 0.18),
+        (icon::PLANET, false, 0.06, 0.34, 18.0, 0.39, 0.16),
+        (icon::SPARKLE, true, 0.77, 0.15, 15.0, 0.82, 0.22),
+    ];
+    for (i, (sym, use_solid, nx, ny, sz, spd, base_alpha)) in sprites.iter().enumerate() {
+        let t = now as f32 * *spd + i as f32 * 1.13;
+        let dx = t.cos() * 18.0 + (t * 0.5).sin() * 8.0;
+        let dy = if celebration {
+            let rise = ((now as f32 * 0.11 * *spd + i as f32 * 0.17).fract()) * area.height();
+            let y_base = area.bottom() - rise;
+            let x_sway = area.left() + area.width() * *nx + t.sin() * 26.0;
+            let p = pos2(x_sway, y_base);
+            let fade = ((1.0 - (y_base - area.top()) / area.height().max(1.0)).sin()).abs().clamp(0.15, 1.0);
+            let sym_use = if i % 3 == 0 { icon::CONFETTI } else if i % 4 == 1 { icon::STAR } else { sym };
+            let col = if i % 2 == 0 { pal_color } else { bg_tint }.gamma_multiply(*base_alpha * 1.35 * fade);
+            let font = if *use_solid { solid(*sz) } else { glyph(*sz) };
+            painter.text(p, Align2::CENTER_CENTER, sym_use, font, col);
+            continue;
+        } else {
+            t.sin() * 16.0
+        };
+        let p = pos2(area.left() + area.width() * *nx + dx, area.top() + area.height() * *ny + dy);
+        let pulse = 0.70 + 0.30 * (now as f32 * 1.5 + i as f32).sin();
+        let col = if i % 2 == 0 { pal_color } else { bg_tint }.gamma_multiply(*base_alpha * pulse);
+        let font = if *use_solid { solid(*sz * (0.94 + 0.08 * pulse)) } else { glyph(*sz * (0.94 + 0.08 * pulse)) };
+        painter.text(p, Align2::CENTER_CENTER, sym, font, col);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WrapFrameKind {
+    Polaroid,
+    VinylSleeve,
+    CirclePortrait,
+    GlassTile,
+}
+
+fn rotated_quad_points(center: Pos2, size: Vec2, angle: f32) -> Vec<Pos2> {
+    let hx = size.x * 0.5;
+    let hy = size.y * 0.5;
+    let (sa, ca) = angle.sin_cos();
+    [vec2(-hx, -hy), vec2(hx, -hy), vec2(hx, hy), vec2(-hx, hy)]
+        .into_iter()
+        .map(|v| pos2(center.x + v.x * ca - v.y * sa, center.y + v.x * sa + v.y * ca))
+        .collect()
+}
+
+fn paint_rotated_rect(painter: &Painter, center: Pos2, size: Vec2, angle: f32, fill: Color32, stroke: Stroke) {
+    let pts = rotated_quad_points(center, size, angle);
+    painter.add(Shape::convex_polygon(pts, fill, stroke));
+}
+
+fn draw_framed_artwork(
+    ui: &Ui,
+    art: &Art,
+    url: &str,
+    center: Pos2,
+    size: f32,
+    angle: f32,
+    kind: WrapFrameKind,
+    pal_color: Color32,
+    alpha: f32,
+    spin_t: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a) as u8);
+    match kind {
+        WrapFrameKind::CirclePortrait => {
+            let rad = size * 0.5;
+            ui.painter().circle_filled(center, rad + 4.0, pal_color.gamma_multiply(0.10 * a));
+            circular_artwork(
+                ui,
+                art,
+                url,
+                center,
+                rad,
+                tint,
+                Stroke::new(1.5_f32, pal_color.gamma_multiply(0.45 * a)),
+                icon::MUSIC_NOTE,
+            );
+            ui.painter().circle_stroke(center, rad + 4.0, Stroke::new(1.0_f32, veil(0.12 * a)));
+        }
+        WrapFrameKind::Polaroid => {
+            let mat_w = size + 14.0;
+            let mat_h = size + 26.0;
+            let mat_center = pos2(center.x - angle.sin() * 5.0, center.y + angle.cos() * 5.0);
+            paint_rotated_rect(
+                ui.painter(),
+                mat_center + vec2(3.0, 5.0),
+                vec2(mat_w, mat_h),
+                angle,
+                Color32::from_black_alpha((95.0 * a) as u8),
+                Stroke::NONE,
+            );
+            paint_rotated_rect(
+                ui.painter(),
+                mat_center,
+                vec2(mat_w, mat_h),
+                angle,
+                Color32::from_rgba_unmultiplied(26, 28, 36, (235.0 * a) as u8),
+                Stroke::new(1.0_f32, veil(0.22 * a)),
+            );
+            if !rotated_artwork_quad(ui, art, url, center, size, angle, tint, Stroke::new(1.0_f32, veil(0.16 * a))) {
+                paint_rotated_rect(
+                    ui.painter(),
+                    center,
+                    Vec2::splat(size),
+                    angle,
+                    veil(0.08 * a),
+                    Stroke::new(1.0_f32, pal_color.gamma_multiply(0.25 * a)),
+                );
+                ui.painter().text(center, Align2::CENTER_CENTER, icon::MUSIC_NOTES, glyph((size * 0.36).clamp(14.0, 26.0)), pal_color.gamma_multiply(0.65 * a));
+            }
+        }
+        WrapFrameKind::VinylSleeve => {
+            let vinyl_off = size * 0.34;
+            paint_vinyl_disc(
+                ui.painter(),
+                center + vec2(vinyl_off, 0.0),
+                size * 0.45,
+                spin_t,
+                pal_color,
+                a,
+            );
+            paint_rotated_rect(
+                ui.painter(),
+                center + vec2(2.0, 4.0),
+                Vec2::splat(size),
+                angle,
+                Color32::from_black_alpha((100.0 * a) as u8),
+                Stroke::NONE,
+            );
+            if !rotated_artwork_quad(ui, art, url, center, size, angle, tint, Stroke::new(1.2_f32, veil(0.24 * a))) {
+                paint_rotated_rect(
+                    ui.painter(),
+                    center,
+                    Vec2::splat(size),
+                    angle,
+                    Color32::from_rgba_unmultiplied(22, 24, 32, (230.0 * a) as u8),
+                    Stroke::new(1.2_f32, pal_color.gamma_multiply(0.35 * a)),
+                );
+                ui.painter().text(center, Align2::CENTER_CENTER, icon::VINYL_RECORD, solid((size * 0.36).clamp(14.0, 26.0)), pal_color.gamma_multiply(0.75 * a));
+            }
+        }
+        WrapFrameKind::GlassTile => {
+            paint_rotated_rect(
+                ui.painter(),
+                center + vec2(0.0, 4.0),
+                Vec2::splat(size + 6.0),
+                angle,
+                pal_color.gamma_multiply(0.09 * a),
+                Stroke::NONE,
+            );
+            if !rotated_artwork_quad(ui, art, url, center, size, angle, tint, Stroke::new(1.2_f32, pal_color.gamma_multiply(0.40 * a))) {
+                paint_rotated_rect(
+                    ui.painter(),
+                    center,
+                    Vec2::splat(size),
+                    angle,
+                    veil(0.07 * a),
+                    Stroke::new(1.0_f32, pal_color.gamma_multiply(0.30 * a)),
+                );
+                ui.painter().text(center, Align2::CENTER_CENTER, icon::DISC, glyph((size * 0.36).clamp(14.0, 26.0)), pal_color.gamma_multiply(0.70 * a));
+            }
+        }
+    }
+}
+
+fn paint_icon_kicker(
+    painter: &Painter,
+    center: Pos2,
+    sym_left: &str,
+    title: &str,
+    sym_right: Option<&str>,
+    pal_color: Color32,
+    alpha: f32,
+) {
+    let col = pal_color.gamma_multiply(alpha);
+    let g_left = painter.layout_no_wrap(sym_left.to_string(), solid(13.0), col);
+    let g_txt = painter.layout_no_wrap(title.to_string(), bold(12.0), col);
+    let g_right = sym_right.map(|s| painter.layout_no_wrap(s.to_string(), solid(13.0), col));
+    let gap = 7.0;
+    let total_w = g_left.rect.width()
+        + gap
+        + g_txt.rect.width()
+        + g_right.as_ref().map(|g| gap + g.rect.width()).unwrap_or(0.0);
+    let mut x = center.x - total_w * 0.5;
+    let lw = g_left.rect.width();
+    let lh = g_left.rect.height();
+    painter.galley(pos2(x, center.y - lh * 0.5), g_left, col);
+    x += lw + gap;
+    let tw = g_txt.rect.width();
+    let th = g_txt.rect.height();
+    painter.galley(pos2(x, center.y - th * 0.5), g_txt, col);
+    x += tw + gap;
+    if let Some(gr) = g_right {
+        let rh = gr.rect.height();
+        painter.galley(pos2(x, center.y - rh * 0.5), gr, col);
+    }
+}
+
+fn collect_wrap_artwork_urls(summary: &crate::wrap::WrapSummary) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut push_unique = |u: &str| {
+        if !u.is_empty() && !urls.iter().any(|existing| existing == u) && urls.len() < 16 {
+            urls.push(u.to_string());
+        }
+    };
+    for t in &summary.top_tracks {
+        push_unique(&t.thumb);
+    }
+    for a in &summary.top_artists {
+        push_unique(&a.thumb);
+    }
+    for al in &summary.top_albums {
+        push_unique(&al.thumb);
+    }
+    urls
+}
+
+fn paint_wrap_living_stage(
+    ui: &Ui,
+    area: Rect,
+    app: &App,
+    summary: &crate::wrap::WrapSummary,
+    slide: usize,
+    now: f64,
+    pal_color: Color32,
+    base_color: Color32,
+) -> Color32 {
+    let urls = collect_wrap_artwork_urls(summary);
+    let focal_url = match slide {
+        3 => summary
+            .top_artists
+            .first()
+            .filter(|a| !a.thumb.is_empty())
+            .map(|a| a.thumb.as_str())
+            .or_else(|| urls.first().map(|s| s.as_str())),
+        4 => summary
+            .top_albums
+            .first()
+            .filter(|a| !a.thumb.is_empty())
+            .map(|a| a.thumb.as_str())
+            .or_else(|| urls.get(1).or_else(|| urls.first()).map(|s| s.as_str())),
+        _ => urls.first().map(|s| s.as_str()),
+    };
+
+    let mut bg_tint = pal_color;
+    if let Some(url) = focal_url {
+        if let Some(blur) = app.art.get(ui.ctx(), url, 1.0) {
+            let side = area.width().max(area.height()) * (1.10 + 0.045 * (now * 0.35).sin() as f32);
+            let drift = vec2((now * 0.27).cos() as f32 * 28.0, (now * 0.19).sin() as f32 * 20.0);
+            let fill = Rect::from_center_size(area.center() + drift, Vec2::splat(side));
+            egui::Image::from_texture((blur.id, fill.size()))
+                .tint(Color32::from_gray(86))
+                .paint_at(ui, fill);
+            bg_tint = blur.tint;
+        }
+    }
+    wash(ui.painter(), area, Color32::from_black_alpha(126), base_color.gamma_multiply(0.92));
+
+    // Kinetic glowing color auroras
+    let orb1_c = pos2(
+        area.center().x - area.width() * 0.26 + (now * 0.42).cos() as f32 * 52.0,
+        area.center().y - area.height() * 0.18 + (now * 0.33).sin() as f32 * 36.0,
+    );
+    let orb2_c = pos2(
+        area.center().x + area.width() * 0.26 + (now * 0.37).sin() as f32 * 54.0,
+        area.center().y + area.height() * 0.22 + (now * 0.29).cos() as f32 * 38.0,
+    );
+    for r_mul in [1.0_f32, 0.65, 0.38] {
+        ui.painter().circle_filled(orb1_c, 200.0 * r_mul, pal_color.gamma_multiply(0.065 / r_mul));
+        ui.painter().circle_filled(orb2_c, 180.0 * r_mul, bg_tint.gamma_multiply(0.055 / r_mul));
+    }
+
+    // Rich multi-framed floating album & artist gallery across viewport periphery
+    if !urls.is_empty() {
+        let gallery: [(f32, f32, f32, f32, WrapFrameKind, f32); 10] = [
+            (0.08, 0.20, 112.0, -0.18, WrapFrameKind::Polaroid, 0.24),
+            (0.91, 0.21, 108.0, 0.16, WrapFrameKind::VinylSleeve, 0.23),
+            (0.09, 0.78, 104.0, 0.14, WrapFrameKind::CirclePortrait, 0.22),
+            (0.91, 0.77, 110.0, -0.15, WrapFrameKind::Polaroid, 0.23),
+            (0.17, 0.46, 66.0, -0.10, WrapFrameKind::GlassTile, 0.18),
+            (0.84, 0.48, 72.0, 0.12, WrapFrameKind::CirclePortrait, 0.20),
+            (0.24, 0.15, 58.0, 0.22, WrapFrameKind::CirclePortrait, 0.18),
+            (0.76, 0.16, 62.0, -0.20, WrapFrameKind::GlassTile, 0.18),
+            (0.23, 0.85, 68.0, -0.16, WrapFrameKind::GlassTile, 0.17),
+            (0.77, 0.84, 60.0, 0.15, WrapFrameKind::CirclePortrait, 0.19),
+        ];
+        for (idx, (nx, ny, sz, base_rot, kind, alpha)) in gallery.iter().enumerate() {
+            let url = &urls[(idx + slide * 2) % urls.len()];
+            let t = now as f32 * (0.26 + idx as f32 * 0.04) + idx as f32 * 1.35;
+            let c = pos2(
+                area.left() + area.width() * *nx + t.cos() * 14.0,
+                area.top() + area.height() * *ny + t.sin() * 16.0,
+            );
+            let wobble = *base_rot + (t * 0.55).sin() * 0.05;
+            draw_framed_artwork(ui, &app.art, url, c, *sz, wobble, *kind, pal_color, *alpha, now as f32 * 0.7);
+        }
+    }
+
+    // Sweeping vector waveform ribbons + drifting vector music icons
+    paint_harmonic_waves(ui.painter(), area, now, pal_color, bg_tint);
+    paint_floating_music_icons(ui.painter(), area, now, pal_color, bg_tint, slide >= 5);
+
+    bg_tint
+}
+
+#[derive(Clone, Copy)]
+struct WrapPlaybackState {
+    slide: usize,
+    paused: bool,
+    progress_secs: f32,
+    last_t: f64,
+}
+
+fn paint_circular_wave_halo(painter: &Painter, center: Pos2, now: f64, e_head: f32, pal_color: Color32, bg_tint: Color32) {
+    let t = now as f32;
+    // Soft expanding breath ripples
+    for ring_idx in 0..3 {
+        let phase = ((now * 0.42 + ring_idx as f64 * 0.33).fract()) as f32;
+        let r = 110.0 + phase * 115.0;
+        let a = (1.0 - phase) * 0.14 * e_head;
+        painter.circle_stroke(center, r, Stroke::new(1.2_f32, pal_color.gamma_multiply(a)));
+    }
+
+    // Two layered fluid polar soundwave ribbons around center
+    let layers = [
+        (146.0_f32, 6.5_f32, 4.0_f32, 2.5_f32, 2.1_f32, 1.0_f32, pal_color, 0.48_f32, 0.055_f32, 2.0_f32),
+        (164.0_f32, 5.5_f32, 3.8_f32, 2.2_f32, -1.7_f32, -1.0_f32, bg_tint, 0.32_f32, 0.025_f32, 1.4_f32),
+    ];
+    let steps = 96usize;
+    for (r_base, a1, a2, a3, spd, dir, col, stroke_a, fill_a, thick) in layers {
+        let mut pts = Vec::with_capacity(steps);
+        for s in 0..steps {
+            let th = s as f32 * std::f32::consts::TAU / steps as f32;
+            let wave = a1 * (5.0 * th + t * spd).sin()
+                + a2 * (3.0 * th - t * spd * 0.78 * dir).cos()
+                + a3 * (8.0 * th + t * spd * 1.4).sin();
+            let r = (r_base + wave) * (0.86 + 0.14 * e_head);
+            pts.push(pos2(center.x + r * th.cos(), center.y + r * th.sin()));
+        }
+        painter.add(Shape::Path(eframe::epaint::PathShape {
+            points: pts,
+            closed: true,
+            fill: col.gamma_multiply(fill_a * e_head),
+            stroke: Stroke::new(thick, col.gamma_multiply(stroke_a * e_head)).into(),
+        }));
+    }
+}
+
+fn wrap_story_stage(app: &App, ui: &mut Ui, story: &crate::wrap::WrapStoryState, out: &mut Vec<Action>) -> Color32 {
+    let area = ui.max_rect();
+    let pal_color = app.saved.theme_palette.color();
+    let base_color = app.saved.theme_base.color();
+    let now_secs = crate::wrap::unix_secs_now();
+    let offset_secs = crate::wrap::local_utc_offset_secs();
+    let summary = crate::wrap::compute_wrap_summary(&app.saved, story.scope, now_secs, offset_secs);
+
+    let now = ui.input(|i| i.time);
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
+
+    const SLIDE_AUTO_SECS: f32 = 8.5;
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+
+    // Stateful playback & smooth entrance clock (supports Pause / Resume)
+    let pb_id = Id::new("wrap-story-playback-state");
+    let mut pb = ui
+        .data(|d| d.get_temp::<WrapPlaybackState>(pb_id))
+        .unwrap_or(WrapPlaybackState {
+            slide: story.slide,
+            paused: false,
+            progress_secs: 0.0,
+            last_t: now,
+        });
+    if pb.slide != story.slide {
+        pb.slide = story.slide;
+        pb.progress_secs = 0.0;
+        pb.last_t = now;
+    }
+
+    let anim_id = Id::new("wrap-story-slide-clock");
+    let (prev_slide, started_at) = ui.data(|d| d.get_temp::<(usize, f64)>(anim_id)).unwrap_or((story.slide, now));
+    let slide_start = if prev_slide != story.slide { now } else { started_at };
+    if prev_slide != story.slide || started_at == now {
+        ui.data_mut(|d| d.insert_temp(anim_id, (story.slide, now)));
+    }
+    let elapsed = (now - slide_start).max(0.0) as f32;
+
+    // Keyboard controls inside Story Deck
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        out.push(Action::CloseWrapStory);
+    } else if ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::P)) {
+        pb.paused = !pb.paused;
+    } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+        out.push(Action::WrapStorySlide(1));
+    } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+        out.push(Action::WrapStorySlide(-1));
+    }
+
+    let dt = (now - pb.last_t).clamp(0.0, 0.1) as f32;
+    pb.last_t = now;
+    if story.slide < 5 && !pb.paused && !pointer_down {
+        pb.progress_secs += dt;
+    }
+
+    let bg_tint = paint_wrap_living_stage(ui, area, app, &summary, story.slide, now, pal_color, base_color);
+
+    // Top bar: [<] [ 6 status segments ] [>]  [2 / 6]  [Pause/Resume]  [Close]
+    let stage_w = (area.width() - 120.0).clamp(520.0, 920.0);
+    let top_rect = Rect::from_center_size(pos2(area.center().x, area.top() + 36.0), vec2(stage_w, 34.0));
+
+    let prev_rect = Rect::from_center_size(pos2(top_rect.left() + 16.0, top_rect.center().y), Vec2::splat(28.0));
+    if story.slide > 0 {
+        if icon_button(ui, prev_rect, Id::new("story-top-prev"), icon::CARET_LEFT, solid(16.0), Color32::WHITE, "Previous slide").clicked() {
+            out.push(Action::WrapStorySlide(-1));
+        }
+    } else {
+        ui.painter().text(prev_rect.center(), Align2::CENTER_CENTER, icon::CARET_LEFT, solid(16.0), FAINT.gamma_multiply(0.35));
+    }
+
+    let close_rect = Rect::from_center_size(pos2(top_rect.right() - 16.0, top_rect.center().y), Vec2::splat(30.0));
+    if icon_button(ui, close_rect, Id::new("story-close-btn"), icon::X, glyph(18.0), Color32::WHITE, "Exit Wrap (Esc)").clicked() {
+        out.push(Action::CloseWrapStory);
+    }
+
+    let pause_rect = Rect::from_center_size(pos2(top_rect.right() - 52.0, top_rect.center().y), Vec2::splat(30.0));
+    if story.slide < 5 {
+        let (p_icon, p_col, p_hint) = if pb.paused {
+            ui.painter().circle_filled(pause_rect.center(), 14.0, pal_color.gamma_multiply(0.22));
+            (icon::PLAY, pal_color, "Resume Wrap (Space)")
+        } else {
+            (icon::PAUSE, Color32::WHITE, "Pause Wrap (Space)")
+        };
+        if icon_button(ui, pause_rect, Id::new("story-pause-btn"), p_icon, solid(15.0), p_col, p_hint).clicked() {
+            pb.paused = !pb.paused;
+        }
+    }
+
+    let count_pos = pos2(top_rect.right() - 94.0, top_rect.center().y);
+    ui.painter().text(count_pos, Align2::CENTER_CENTER, &format!("{} / 6", story.slide + 1), medium(12.0), MUTED);
+
+    let next_rect = Rect::from_center_size(pos2(top_rect.right() - 134.0, top_rect.center().y), Vec2::splat(28.0));
+    if story.slide < 5 {
+        if icon_button(ui, next_rect, Id::new("story-top-next"), icon::CARET_RIGHT, solid(16.0), Color32::WHITE, "Next slide").clicked() {
+            out.push(Action::WrapStorySlide(1));
+        }
+    } else {
+        ui.painter().text(next_rect.center(), Align2::CENTER_CENTER, icon::CARET_RIGHT, solid(16.0), FAINT.gamma_multiply(0.35));
+    }
+
+    let segs_left = prev_rect.right() + 10.0;
+    let segs_right = next_rect.left() - 10.0;
+    let seg_gap = 8.0;
+    let seg_w = ((segs_right - segs_left) - 5.0 * seg_gap) / 6.0;
+    let seg_frac = (pb.progress_secs / SLIDE_AUTO_SECS).clamp(0.0, 1.0);
+
+    for s in 0..6 {
+        let sx = segs_left + s as f32 * (seg_w + seg_gap);
+        let seg_rect = Rect::from_min_size(pos2(sx, top_rect.center().y - 2.0), vec2(seg_w, 4.0));
+        ui.painter().rect_filled(seg_rect, 2.0, veil(0.20));
+        if s < story.slide {
+            ui.painter().rect_filled(seg_rect, 2.0, pal_color);
+        } else if s == story.slide {
+            let fill_w = if story.slide == 5 { seg_w } else { seg_w * seg_frac };
+            ui.painter().rect_filled(Rect::from_min_size(seg_rect.min, vec2(fill_w.max(2.0), 4.0)), 2.0, pal_color);
+        }
+        let click_r = ui.interact(seg_rect.expand2(vec2(0.0, 10.0)), Id::new(("story-seg", s)), Sense::click());
+        if click_r.clicked() {
+            out.push(Action::WrapStorySlide(s as isize - story.slide as isize));
+        }
+    }
+    if story.slide < 5 && !pb.paused && pb.progress_secs >= SLIDE_AUTO_SECS && !pointer_down {
+        out.push(Action::WrapStorySlide(1));
+    }
+
+    let card_h = (area.height() - 118.0).clamp(420.0, 640.0);
+    let card = Rect::from_center_size(pos2(area.center().x, area.center().y + 10.0), vec2(stage_w, card_h));
+    let (_, _, _, _, _, _, persona_title, persona_desc) = daypart_summary(&summary.daypart_ms);
+
+    match story.slide {
+        0 => {
+            // Slide 1: The Pulse — Circular fluid wave halo + varied-frame orbiting artworks
+            let e_head = ease_out_stagger(elapsed, 0.0, 0.45);
+            let e_num = ease_out_stagger(elapsed, 0.08, 0.90);
+            let e_sub = ease_out_stagger(elapsed, 0.25, 0.45);
+
+            let pulse_c = pos2(card.center().x, card.center().y - 46.0);
+            paint_circular_wave_halo(ui.painter(), pulse_c, now, e_head, pal_color, bg_tint);
+
+            // Orbiting multi-framed artworks gliding cleanly around the circular wave (never crossing center text)
+            let urls = collect_wrap_artwork_urls(&summary);
+            if !urls.is_empty() {
+                let orbit_specs: [(f32, WrapFrameKind); 6] = [
+                    (46.0, WrapFrameKind::CirclePortrait),
+                    (52.0, WrapFrameKind::Polaroid),
+                    (42.0, WrapFrameKind::GlassTile),
+                    (50.0, WrapFrameKind::VinylSleeve),
+                    (44.0, WrapFrameKind::CirclePortrait),
+                    (48.0, WrapFrameKind::Polaroid),
+                ];
+                let sub_y = card.center().y + 22.0;
+                for (idx, (sz, kind)) in orbit_specs.iter().enumerate() {
+                    let th = now as f32 * 0.24 + idx as f32 * (std::f32::consts::TAU / orbit_specs.len() as f32);
+                    let ox = pulse_c.x + 216.0 * th.cos();
+                    let mut oy = pulse_c.y + 114.0 * th.sin();
+                    // Keep the center subtitle band ("13 qualified plays · ...") completely clear
+                    if (ox - card.center().x).abs() < 208.0 && (oy - sub_y).abs() < 34.0 {
+                        let push = (34.0 - (oy - sub_y).abs()) / 34.0;
+                        if oy >= sub_y {
+                            oy += push * 26.0;
+                        } else {
+                            oy -= push * 28.0;
+                        }
+                    }
+                    let url = &urls[idx % urls.len()];
+                    let tilt = 0.16 * th.sin();
+                    draw_framed_artwork(
+                        ui,
+                        &app.art,
+                        url,
+                        pos2(ox, oy),
+                        *sz * (0.85 + 0.15 * e_head),
+                        tilt,
+                        *kind,
+                        pal_color,
+                        0.92 * e_head,
+                        now as f32 * 1.1,
+                    );
+                }
+            }
+
+            let y_h = (1.0 - e_head) * 20.0;
+            paint_icon_kicker(ui.painter(), pos2(card.center().x, card.top() + 34.0 + y_h), icon::WAVEFORM, "YOUR PULSE", None, pal_color, e_head);
+            ui.painter().text(pos2(card.center().x, card.top() + 68.0 + y_h), Align2::CENTER_CENTER, &summary.title, bold(34.0), Color32::WHITE.gamma_multiply(e_head));
+
+            let anim_ms = (summary.total_listen_ms as f64 * e_num as f64).round() as u64;
+            let dur = crate::wrap::format_listen_duration(anim_ms);
+            ui.painter().text(pos2(card.center().x, pulse_c.y + (1.0 - e_num) * 18.0), Align2::CENTER_CENTER, &dur, bold(70.0), Color32::WHITE.gamma_multiply(e_head));
+
+            let anim_plays = (summary.total_plays as f32 * e_num).round() as u32;
+            let anim_songs = (summary.unique_songs as f32 * e_num).round() as usize;
+            let anim_artists = (summary.unique_artists as f32 * e_num).round() as usize;
+            ui.painter().text(
+                pos2(card.center().x, card.center().y + 22.0 + (1.0 - e_sub) * 14.0),
+                Align2::CENTER_CENTER,
+                &format!("{anim_plays} qualified plays · {anim_songs} songs · {anim_artists} artists"),
+                sans(15.5),
+                MUTED.gamma_multiply(e_sub),
+            );
+
+            let sub_tiles = [
+                (icon::CALENDAR_CHECK, "Active days", summary.active_days.to_string()),
+                (icon::FIRE, "Longest streak", format!("{} days", summary.longest_streak_days)),
+                (icon::STAR_FOUR, "Busiest day", summary.busiest_weekday.clone()),
+                (icon::CLOCK, "Peak hour", summary.busiest_hour_label.clone()),
+            ];
+            let tw = (card.width() - 72.0) / 4.0;
+            for (i, (sym, k, v)) in sub_tiles.iter().enumerate() {
+                let et = ease_out_stagger(elapsed, 0.18 + i as f32 * 0.09, 0.45);
+                let dy = (1.0 - et) * 26.0;
+                let r = Rect::from_min_size(pos2(card.left() + 24.0 + i as f32 * (tw + 8.0), card.bottom() - 144.0 + dy), vec2(tw, 88.0));
+                ui.painter().rect_filled(r, 14.0, veil(0.07 * et));
+                ui.painter().rect_stroke(r, 14.0, Stroke::new(1.0_f32, veil(0.12 * et)), StrokeKind::Inside);
+
+                let g_sym = ui.painter().layout_no_wrap(sym.to_string(), solid(13.0), pal_color.gamma_multiply(et));
+                let g_lbl = ui.painter().layout_no_wrap(k.to_string(), sans(11.5), MUTED.gamma_multiply(et));
+                let lw = g_sym.rect.width() + 6.0 + g_lbl.rect.width();
+                let lx = r.center().x - lw * 0.5;
+                let sw = g_sym.rect.width();
+                let sh = g_sym.rect.height();
+                let th = g_lbl.rect.height();
+                ui.painter().galley(pos2(lx, r.top() + 24.0 - sh * 0.5), g_sym, pal_color.gamma_multiply(et));
+                ui.painter().galley(pos2(lx + sw + 6.0, r.top() + 24.0 - th * 0.5), g_lbl, MUTED.gamma_multiply(et));
+                ui.painter().text(pos2(r.center().x, r.top() + 55.0), Align2::CENTER_CENTER, v, bold(16.0), Color32::WHITE.gamma_multiply(et));
+            }
+            let ep = ease_out_stagger(elapsed, 0.50, 0.45);
+            paint_icon_kicker(
+                ui.painter(),
+                pos2(card.center().x, card.bottom() - 26.0),
+                icon::SPARKLE,
+                &format!("{persona_title} — {persona_desc}"),
+                None,
+                pal_color,
+                ep,
+            );
+        }
+        1 => {
+            // Slide 2: The Obsession (#1 Track) — Vinyl LP slide-out, symmetric vector spectrum & orbiting music notes
+            let e1 = ease_out_stagger(elapsed, 0.0, 0.55);
+            let e2 = ease_out_stagger(elapsed, 0.16, 0.50);
+            paint_icon_kicker(ui.painter(), pos2(card.center().x, card.top() + 36.0 + (1.0 - e1) * 16.0), icon::CROWN, "YOUR #1 OBSESSION", None, pal_color, e1);
+            if let Some(top) = summary.top_tracks.first() {
+                let float_y = (now * 1.6).sin() as f32 * 5.0;
+                let art_center = pos2(card.center().x - 26.0 * e1, card.center().y - 66.0 + float_y + (1.0 - e1) * 24.0);
+                let vinyl_c = pos2(art_center.x + 88.0 * e1, art_center.y);
+                paint_vinyl_disc(ui.painter(), vinyl_c, 92.0 * (0.88 + 0.12 * e1), now as f32 * 1.15, pal_color, e1);
+
+                for side in [-1.0_f32, 1.0_f32] {
+                    for b in 0..8 {
+                        let bx = card.center().x + side * (162.0 + b as f32 * 10.0);
+                        let amp = (8.0 + 26.0 * ((now * 5.2 + b as f64 * 0.7).sin().abs() as f32)) * (1.0 - b as f32 * 0.08) * e2;
+                        let br = Rect::from_center_size(pos2(bx, art_center.y), vec2(4.0, amp));
+                        ui.painter().rect_filled(br, 2.0, pal_color.gamma_multiply(0.55 * e2));
+                    }
+                }
+
+                let halo_r = 122.0 + ((now * 2.2).sin() as f32 * 7.0);
+                ui.painter().circle_filled(art_center, halo_r, pal_color.gamma_multiply(0.11 * e1));
+                let art_size = 204.0 * (0.90 + 0.10 * e1);
+                let art_r = Rect::from_center_size(art_center, Vec2::splat(art_size));
+                artwork(ui, &app.art, &top.thumb, art_r, 16.0);
+                ui.painter().rect_stroke(art_r, 16.0, Stroke::new(1.2_f32, veil(0.18 * e1)), StrokeKind::Inside);
+
+                for k in 0..4 {
+                    let th = now as f32 * 0.8 + k as f32 * std::f32::consts::FRAC_PI_2;
+                    let np = pos2(art_center.x + 148.0 * th.cos(), art_center.y + 114.0 * th.sin());
+                    let sym = if k % 2 == 0 { icon::MUSIC_NOTE } else { icon::SPARKLE };
+                    ui.painter().text(np, Align2::CENTER_CENTER, sym, solid(15.0), pal_color.gamma_multiply(0.50 * e2));
+                }
+
+                let bars_y = art_r.bottom() + 20.0;
+                for b in 0..14 {
+                    let bx = card.center().x + (b as f32 - 6.5) * 9.0;
+                    let amp = if app.playing() {
+                        4.0 + 12.0 * ((now * 6.0 + b as f64 * 0.75).sin().abs() as f32)
+                    } else {
+                        4.0 + 5.0 * ((now * 3.0 + b as f64 * 0.6).sin().abs() as f32)
+                    } * e2;
+                    let br = Rect::from_center_size(pos2(bx, bars_y), vec2(4.0, amp));
+                    ui.painter().rect_filled(br, 2.0, pal_color.gamma_multiply(0.85 * e2));
+                }
+
+                let ty = bars_y + 24.0 + (1.0 - e2) * 16.0;
+                label(ui, pos2(card.center().x, ty), Align2::CENTER_CENTER, &top.title, bold(27.0), Color32::WHITE.gamma_multiply(e2), card.width() - 80.0);
+                label(ui, pos2(card.center().x, ty + 30.0), Align2::CENTER_CENTER, &top.artist, sans(15.5), MUTED.gamma_multiply(e2), card.width() - 80.0);
+                let mins = ((top.listen_ms / 60_000).max(1) as f32 * e2).round().max(1.0) as u64;
+                let plays = (top.plays as f32 * e2).round().max(1.0) as u32;
+                paint_icon_kicker(
+                    ui.painter(),
+                    pos2(card.center().x, ty + 62.0),
+                    icon::HEART,
+                    &format!("Played {plays} times · {mins} minutes together"),
+                    None,
+                    pal_color,
+                    e2,
+                );
+                let p_rect = Rect::from_center_size(pos2(card.center().x, card.bottom() - 26.0), vec2(150.0, 32.0));
+                if stats_pill_button(ui, p_rect, Id::new("story-play-anthem"), Some(icon::PLAY), "Play Anthem", true, pal_color, false).clicked() {
+                    let items = crate::wrap::top_tracks_as_items(&summary.top_tracks, 25);
+                    out.push(Action::Play(items, 0));
+                }
+            } else {
+                ui.painter().text(card.center(), Align2::CENTER_CENTER, "No tracks recorded in this period yet.", sans(15.0), MUTED);
+            }
+        }
+        2 => {
+            // Slide 3: Top 5 Anthems — Trophy/music vector accents + staggered artwork rows + live #1 EQ
+            let eh = ease_out_stagger(elapsed, 0.0, 0.40);
+            paint_icon_kicker(ui.painter(), pos2(card.center().x, card.top() + 34.0), icon::TROPHY, "TOP 5 ANTHEMS", Some(icon::MUSIC_NOTES), pal_color, eh);
+            ui.painter().text(pos2(card.center().x, card.top() + 64.0), Align2::CENTER_CENTER, &summary.title, bold(26.0), Color32::WHITE.gamma_multiply(eh));
+            let top_score = summary.top_tracks.first().map(|t| t.listen_ms.max(t.plays as u64 * 1000)).unwrap_or(1).max(1);
+            for (idx, tr) in summary.top_tracks.iter().take(5).enumerate() {
+                let er = ease_out_stagger(elapsed, 0.08 + idx as f32 * 0.09, 0.45);
+                let slide_dx = (1.0 - er) * 42.0;
+                let row = Rect::from_center_size(pos2(card.center().x + slide_dx, card.top() + 128.0 + idx as f32 * 62.0), vec2(card.width() - 72.0, 54.0));
+                let r_resp = ui.interact(row, Id::new(("story-top-song", idx)), Sense::click());
+                let r_hov = hover_of(ui, &r_resp);
+                ui.painter().rect_filled(row, 12.0, veil((0.05 + 0.06 * r_hov) * er));
+                ui.painter().rect_stroke(row, 12.0, Stroke::new(1.0_f32, veil((0.06 + 0.14 * r_hov) * er)), StrokeKind::Inside);
+
+                let score = tr.listen_ms.max(tr.plays as u64 * 1000);
+                let frac = (score as f32 / top_score as f32).clamp(0.14, 1.0) * er;
+                let fill_rect = Rect::from_min_size(row.min, vec2(row.width() * frac, row.height()));
+                ui.painter().rect_filled(fill_rect, 12.0, pal_color.gamma_multiply(0.11 * er));
+
+                if idx == 0 {
+                    ui.painter().text(pos2(row.left() + 24.0, row.center().y - 10.0), Align2::CENTER_CENTER, icon::CROWN, solid(11.0), pal_color.gamma_multiply(er));
+                    ui.painter().text(pos2(row.left() + 24.0, row.center().y + 6.0), Align2::CENTER_CENTER, "#1", bold(14.5), pal_color.gamma_multiply(er));
+                } else {
+                    ui.painter().text(pos2(row.left() + 24.0, row.center().y), Align2::CENTER_CENTER, format!("#{}", idx + 1), bold(15.5), pal_color.gamma_multiply(er));
+                }
+                let thumb = Rect::from_center_size(pos2(row.left() + 68.0, row.center().y), Vec2::splat(42.0));
+                artwork(ui, &app.art, &tr.thumb, thumb, 8.0);
+                if r_hov > 0.15 {
+                    ui.painter().rect_filled(thumb, 8.0, Color32::from_black_alpha((120.0 * r_hov) as u8));
+                    ui.painter().text(thumb.center(), Align2::CENTER_CENTER, icon::PLAY, solid(15.0), Color32::WHITE);
+                }
+                label(ui, pos2(row.left() + 104.0, row.center().y - 9.0), Align2::LEFT_CENTER, &tr.title, bold(14.5), Color32::WHITE.gamma_multiply(er), row.width() - 255.0);
+                label(ui, pos2(row.left() + 104.0, row.center().y + 9.0), Align2::LEFT_CENTER, &tr.artist, sans(12.0), MUTED.gamma_multiply(er), row.width() - 255.0);
+
+                if idx == 0 || r_hov > 0.15 {
+                    for b in 0..3 {
+                        let bh = 5.0 + 10.0 * ((now * 6.5 + b as f64 * 1.1).sin().abs() as f32);
+                        let br = Rect::from_center_size(pos2(row.right() - 88.0 + b as f32 * 5.5, row.center().y), vec2(3.0, bh));
+                        ui.painter().rect_filled(br, 1.5, pal_color.gamma_multiply(er));
+                    }
+                }
+                ui.painter().text(pos2(row.right() - 18.0, row.center().y), Align2::RIGHT_CENTER, format!("{} plays", tr.plays), medium(12.5), MUTED.gamma_multiply(er));
+                if r_resp.clicked() {
+                    let items = crate::wrap::top_tracks_as_items(&summary.top_tracks, 25);
+                    out.push(Action::Play(items, idx));
+                }
+            }
+        }
+        3 => {
+            // Slide 4: Top Artists — orbiting vinyl halo + crowned #1 + runner-up artist thumbnails flanking & rows
+            let eh = ease_out_stagger(elapsed, 0.0, 0.45);
+            paint_icon_kicker(ui.painter(), pos2(card.center().x, card.top() + 34.0), icon::MICROPHONE_STAGE, "YOUR SOUNDTRACK CREATORS", None, pal_color, eh);
+            if let Some(top_art) = summary.top_artists.first() {
+                let disc = pos2(card.center().x, card.top() + 140.0 + (1.0 - eh) * 18.0);
+                let angle = (now * 0.55) as f32;
+
+                ui.painter().circle_stroke(disc, 70.0, Stroke::new(1.2_f32, pal_color.gamma_multiply(0.32 * eh)));
+                ui.painter().circle_stroke(disc, 84.0, Stroke::new(1.0_f32, veil(0.10 * eh)));
+                let orbit_pt = disc + vec2((angle * 1.4).cos(), (angle * 1.4).sin()) * 70.0;
+                ui.painter().circle_filled(orbit_pt, 4.5, pal_color.gamma_multiply(eh));
+                let orbit_note = disc + vec2((-angle * 0.9).cos(), (-angle * 0.9).sin()) * 84.0;
+                ui.painter().text(orbit_note, Align2::CENTER_CENTER, icon::MUSIC_NOTE, solid(13.0), pal_color.gamma_multiply(0.85 * eh));
+
+                let side_offsets = [(-175.0_f32, -8.0_f32, 26.0_f32), (175.0, -8.0, 26.0), (-248.0, 18.0, 20.0), (248.0, 18.0, 20.0)];
+                for (si, a) in summary.top_artists.iter().skip(1).take(4).enumerate() {
+                    let (ox, oy, orad) = side_offsets[si];
+                    let bob = (now as f32 * 1.4 + si as f32 * 1.3).sin() * 6.0;
+                    let sat_c = pos2(disc.x + ox * eh, disc.y + oy + bob);
+                    ui.painter().line_segment([disc, sat_c], Stroke::new(1.0_f32, pal_color.gamma_multiply(0.14 * eh)));
+                    circular_artwork(
+                        ui,
+                        &app.art,
+                        &a.thumb,
+                        sat_c,
+                        orad,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (210.0 * eh) as u8),
+                        Stroke::new(1.5_f32, pal_color.gamma_multiply(0.45 * eh)),
+                        icon::USER,
+                    );
+                }
+
+                if !top_art.thumb.is_empty() {
+                    rotating_circular_artwork(ui, &app.art, &top_art.thumb, disc, 56.0, angle, pal_color);
+                } else {
+                    circular_artwork(ui, &app.art, "", disc, 56.0, Color32::WHITE, Stroke::new(1.5_f32, pal_color), icon::CROWN);
+                }
+                ui.painter().text(pos2(disc.x, disc.y - 68.0), Align2::CENTER_CENTER, icon::CROWN, solid(17.0), pal_color.gamma_multiply(eh));
+
+                ui.painter().text(pos2(card.center().x, disc.y + 82.0), Align2::CENTER_CENTER, &top_art.artist, bold(26.0), Color32::WHITE.gamma_multiply(eh));
+                let denom = summary.total_listen_ms.max(top_art.listen_ms).max(1);
+                let raw_pct = ((top_art.listen_ms * 100) / denom).clamp(1, 100);
+                let anim_pct = ((raw_pct as f32) * ease_out_stagger(elapsed, 0.12, 0.70)).round() as u64;
+                ui.painter().text(pos2(card.center().x, disc.y + 108.0), Align2::CENTER_CENTER, format!("#1 Artist · {anim_pct}% of your listening"), sans(13.5), pal_color.gamma_multiply(eh));
+
+                let top_ms = top_art.listen_ms.max(1);
+                for (i, a) in summary.top_artists.iter().enumerate().skip(1).take(4) {
+                    let ea = ease_out_stagger(elapsed, 0.14 + (i as f32 - 1.0) * 0.09, 0.45);
+                    let y = disc.y + 148.0 + (i - 1) as f32 * 44.0 + (1.0 - ea) * 16.0;
+                    let rw = card.width() - 96.0;
+                    let rx = card.left() + 48.0;
+                    ui.painter().text(pos2(rx, y), Align2::LEFT_CENTER, format!("#{}", i + 1), bold(13.0), pal_color.gamma_multiply(ea));
+                    circular_artwork(
+                        ui,
+                        &app.art,
+                        &a.thumb,
+                        pos2(rx + 42.0, y),
+                        14.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * ea) as u8),
+                        Stroke::new(1.0_f32, veil(0.22 * ea)),
+                        icon::USER,
+                    );
+                    label(ui, pos2(rx + 68.0, y), Align2::LEFT_CENTER, &a.artist, medium(14.0), Color32::WHITE.gamma_multiply(ea), 196.0);
+                    let bar_bg = Rect::from_min_size(pos2(rx + 276.0, y - 4.0), vec2((rw - 346.0).max(80.0), 8.0));
+                    ui.painter().rect_filled(bar_bg, 4.0, veil(0.08 * ea));
+                    let frac = (a.listen_ms as f32 / top_ms as f32).clamp(0.06, 1.0) * ea;
+                    ui.painter().rect_filled(Rect::from_min_size(bar_bg.min, vec2(bar_bg.width() * frac, 8.0)), 4.0, pal_color.gamma_multiply(ea));
+                    let mins = (a.listen_ms / 60_000).max(1);
+                    ui.painter().text(pos2(rx + rw, y), Align2::RIGHT_CENTER, format!("{mins}m"), sans(12.0), MUTED.gamma_multiply(ea));
+                }
+            }
+        }
+        4 => {
+            // Slide 5: Taste & Evolution — Discovery compass + orbiting sparkle + top albums & daypart icons
+            let eh = ease_out_stagger(elapsed, 0.0, 0.45);
+            let eg = ease_out_stagger(elapsed, 0.10, 0.85);
+            paint_icon_kicker(ui.painter(), pos2(card.center().x, card.top() + 34.0), icon::COMPASS, "TASTE & EVOLUTION", Some(icon::SPARKLE), pal_color, eh);
+
+            let g_center = pos2(card.center().x, card.top() + 126.0);
+            let g_rad = 54.0_f32;
+            for (ai, al) in summary.top_albums.iter().take(4).enumerate() {
+                let side = if ai % 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+                let dist = if ai < 2 { 158.0 } else { 236.0 };
+                let float_a = pos2(
+                    g_center.x + side * dist,
+                    g_center.y + (now as f32 * 1.1 + ai as f32 * 1.6).sin() * 8.0,
+                );
+                let sz = if ai < 2 { 54.0 } else { 44.0 };
+                let frame = if ai % 2 == 0 { WrapFrameKind::Polaroid } else { WrapFrameKind::CirclePortrait };
+                draw_framed_artwork(
+                    ui,
+                    &app.art,
+                    &al.thumb,
+                    float_a,
+                    sz,
+                    side * (0.12 + 0.04 * (now as f32 + ai as f32).sin()),
+                    frame,
+                    pal_color,
+                    0.90 * eh,
+                    now as f32,
+                );
+            }
+
+            ui.painter().circle_stroke(g_center, g_rad, Stroke::new(10.0_f32, veil(0.08)));
+            ui.painter().circle_stroke(g_center, g_rad + 14.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.18 * eh)));
+            let sweep = (summary.discovery_pct as f32 / 100.0) * std::f32::consts::TAU * eg;
+            if sweep > 0.04 {
+                let steps = (sweep * 20.0).max(6.0) as usize;
+                let mut pts = Vec::with_capacity(steps + 1);
+                for s in 0..=steps {
+                    let th = -std::f32::consts::FRAC_PI_2 + (s as f32 / steps as f32) * sweep;
+                    pts.push(pos2(g_center.x + g_rad * th.cos(), g_center.y + g_rad * th.sin()));
+                }
+                ui.painter().add(Shape::Path(eframe::epaint::PathShape {
+                    points: pts,
+                    closed: false,
+                    fill: Color32::TRANSPARENT,
+                    stroke: Stroke::new(10.0_f32, pal_color).into(),
+                }));
+                let tip_th = -std::f32::consts::FRAC_PI_2 + sweep;
+                let tip_p = pos2(g_center.x + (g_rad + 14.0) * tip_th.cos(), g_center.y + (g_rad + 14.0) * tip_th.sin());
+                ui.painter().text(tip_p, Align2::CENTER_CENTER, icon::SPARKLE, solid(14.0), Color32::WHITE.gamma_multiply(eg));
+            }
+            let anim_disc = (summary.discovery_pct as f32 * eg).round() as u32;
+            ui.painter().text(g_center, Align2::CENTER_CENTER, format!("{anim_disc}%"), bold(25.0), Color32::WHITE.gamma_multiply(eh));
+            ui.painter().text(
+                pos2(card.center().x, g_center.y + 80.0),
+                Align2::CENTER_CENTER,
+                format!("New Discoveries · {} new tracks · {} new artists", summary.new_tracks_count, summary.new_artists_count),
+                sans(13.5),
+                MUTED.gamma_multiply(eh),
+            );
+
+            let (pct_m, pct_a, pct_e, pct_n, _, _, _, _) = daypart_summary(&summary.daypart_ms);
+            let bars = [
+                (icon::SUN_HORIZON, "Morning", pct_m),
+                (icon::SUN, "Afternoon", pct_a),
+                (icon::CLOUD_SUN, "Evening", pct_e),
+                (icon::MOON_STARS, "Night", pct_n),
+            ];
+            for (i, (sym, name, pct)) in bars.iter().enumerate() {
+                let eb = ease_out_stagger(elapsed, 0.22 + i as f32 * 0.08, 0.55);
+                let y = card.top() + 252.0 + i as f32 * 42.0;
+                let rx = card.left() + 64.0;
+                let bw = card.width() - 224.0;
+                ui.painter().text(pos2(rx, y), Align2::CENTER_CENTER, sym, solid(15.0), pal_color.gamma_multiply(eb));
+                ui.painter().text(pos2(rx + 22.0, y), Align2::LEFT_CENTER, name, medium(13.5), Color32::WHITE.gamma_multiply(eb));
+                let track = Rect::from_min_size(pos2(rx + 108.0, y - 5.0), vec2(bw, 10.0));
+                ui.painter().rect_filled(track, 5.0, veil(0.08 * eb));
+                if *pct > 0 {
+                    let frac = ((*pct as f32 / 100.0) * eb).clamp(0.02, 1.0);
+                    let filled_w = bw * frac;
+                    ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(filled_w, 10.0)), 5.0, pal_color);
+                    ui.painter().circle_filled(pos2(track.left() + filled_w, y), 6.0, Color32::WHITE.gamma_multiply(0.85 * eb));
+                }
+                let shown_pct = (*pct as f32 * eb).round() as u32;
+                ui.painter().text(pos2(track.right() + 14.0, y), Align2::LEFT_CENTER, format!("{shown_pct}%"), bold(13.0), MUTED.gamma_multiply(eb));
+            }
+        }
+        _ => {
+            // Slide 6: Animated Finale Keepsake — Fanned Multi-Framed Collage + Song/Artist Keepsakes
+            let ef = ease_out_stagger(elapsed, 0.0, 0.60);
+            let center = pos2(card.center().x, card.center().y - 54.0);
+            let angle = (now * 0.65) as f32;
+
+            if let Some(t2) = summary.top_tracks.get(1) {
+                draw_framed_artwork(
+                    ui,
+                    &app.art,
+                    &t2.thumb,
+                    pos2(center.x - 94.0 * ef, center.y + 8.0),
+                    102.0 * ef,
+                    -0.26 + (now as f32 * 0.9).sin() * 0.03,
+                    WrapFrameKind::Polaroid,
+                    pal_color,
+                    0.92 * ef,
+                    now as f32,
+                );
+            }
+            if let Some(t3) = summary.top_tracks.get(2) {
+                draw_framed_artwork(
+                    ui,
+                    &app.art,
+                    &t3.thumb,
+                    pos2(center.x + 94.0 * ef, center.y + 8.0),
+                    102.0 * ef,
+                    0.26 + (now as f32 * 0.9 + 1.4).sin() * 0.03,
+                    WrapFrameKind::GlassTile,
+                    pal_color,
+                    0.92 * ef,
+                    now as f32,
+                );
+            }
+
+            let ring_r = 94.0 + (now * 2.0).sin() as f32 * 6.0;
+            ui.painter().circle_stroke(center, ring_r, Stroke::new(1.5_f32, pal_color.gamma_multiply(0.38 * ef)));
+            if let Some(top) = summary.top_tracks.first() {
+                rotating_circular_artwork(ui, &app.art, &top.thumb, center, 72.0 * (0.9 + 0.1 * ef), angle, pal_color);
+            } else {
+                circular_artwork(ui, &app.art, "", center, 72.0, Color32::WHITE, Stroke::new(1.5_f32, pal_color), icon::VINYL_RECORD);
+            }
+            ui.painter().text(pos2(center.x, center.y - 98.0), Align2::CENTER_CENTER, icon::CONFETTI, solid(20.0), pal_color.gamma_multiply(ef));
+            ui.painter().text(pos2(card.center().x, center.y + 104.0), Align2::CENTER_CENTER, &format!("{} Wrap Complete", summary.title), bold(29.0), Color32::WHITE.gamma_multiply(ef));
+
+            let chip_w = ((card.width() - 96.0) * 0.5).clamp(200.0, 290.0);
+            let chip_y = center.y + 158.0;
+            if let Some(top) = summary.top_tracks.first() {
+                let c1 = Rect::from_center_size(pos2(card.center().x - chip_w * 0.5 - 8.0, chip_y), vec2(chip_w, 50.0));
+                ui.painter().rect_filled(c1, 12.0, veil(0.08 * ef));
+                ui.painter().rect_stroke(c1, 12.0, Stroke::new(1.0_f32, veil(0.14 * ef)), StrokeKind::Inside);
+                artwork(ui, &app.art, &top.thumb, Rect::from_center_size(pos2(c1.left() + 26.0, c1.center().y), Vec2::splat(34.0)), 6.0);
+                ui.painter().text(pos2(c1.left() + 52.0, c1.center().y - 9.0), Align2::LEFT_CENTER, "TOP TRACK", bold(9.5), pal_color.gamma_multiply(ef));
+                label(ui, pos2(c1.left() + 52.0, c1.center().y + 8.0), Align2::LEFT_CENTER, &top.title, bold(12.5), Color32::WHITE.gamma_multiply(ef), chip_w - 64.0);
+            }
+            if let Some(art_top) = summary.top_artists.first() {
+                let c2 = Rect::from_center_size(pos2(card.center().x + chip_w * 0.5 + 8.0, chip_y), vec2(chip_w, 50.0));
+                ui.painter().rect_filled(c2, 12.0, veil(0.08 * ef));
+                ui.painter().rect_stroke(c2, 12.0, Stroke::new(1.0_f32, veil(0.14 * ef)), StrokeKind::Inside);
+                circular_artwork(
+                    ui,
+                    &app.art,
+                    &art_top.thumb,
+                    pos2(c2.left() + 26.0, c2.center().y),
+                    17.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * ef) as u8),
+                    Stroke::new(1.2_f32, pal_color.gamma_multiply(0.65 * ef)),
+                    icon::USER,
+                );
+                ui.painter().text(pos2(c2.left() + 52.0, c2.center().y - 9.0), Align2::LEFT_CENTER, "TOP ARTIST", bold(9.5), pal_color.gamma_multiply(ef));
+                label(ui, pos2(c2.left() + 52.0, c2.center().y + 8.0), Align2::LEFT_CENTER, &art_top.artist, bold(12.5), Color32::WHITE.gamma_multiply(ef), chip_w - 64.0);
+            }
+
+            let btn_y = card.bottom() - 32.0;
+            let draw_wrap_vector_btn = |rect: Rect, id: Id, is_close: bool, text_lbl: &str, filled: bool| -> Response {
+                let resp = ui.interact(rect, id, Sense::click());
+                let hov = hover_of(ui, &resp);
+                let rounding = rect.height() * 0.5;
+                let (bg, border, ink, sym_col) = if filled {
+                    let fg = contrast_text_for(pal_color);
+                    let lift = if hov > 0.01 { pal_color.lerp_to_gamma(Color32::WHITE, 0.12 * hov) } else { pal_color };
+                    (lift, Stroke::new(1.0_f32, veil(0.16)), fg, fg)
+                } else {
+                    (
+                        veil(0.06 + 0.06 * hov),
+                        Stroke::new(1.0_f32, pal_color.gamma_multiply(0.28 + 0.35 * hov)),
+                        if hov > 0.1 { Color32::WHITE } else { TEXT },
+                        pal_color,
+                    )
+                };
+                ui.painter().rect_filled(rect, rounding, bg);
+                ui.painter().rect_stroke(rect, rounding, border, StrokeKind::Inside);
+
+                let font = if filled { bold(12.5) } else { medium(12.5) };
+                let galley = ui.painter().layout_no_wrap(text_lbl.to_string(), font, ink);
+                let icon_sz = 12.0_f32;
+                let gap = 8.0_f32;
+                let total_w = icon_sz + gap + galley.rect.width();
+                let ic = pos2(rect.center().x - total_w * 0.5 + icon_sz * 0.5, rect.center().y);
+                let stroke = Stroke::new(1.8_f32, sym_col);
+
+                if is_close {
+                    let r = 4.6_f32;
+                    ui.painter().line_segment([pos2(ic.x - r, ic.y - r), pos2(ic.x + r, ic.y + r)], stroke);
+                    ui.painter().line_segment([pos2(ic.x + r, ic.y - r), pos2(ic.x - r, ic.y + r)], stroke);
+                } else {
+                    // Clean circular vector replay arrow (285-deg arc + crisp arrowhead)
+                    let r = 5.4_f32;
+                    let steps = 18usize;
+                    let start = -std::f32::consts::FRAC_PI_2 - 0.35;
+                    let sweep = std::f32::consts::TAU * 0.78;
+                    let arc: Vec<Pos2> = (0..=steps)
+                        .map(|s| {
+                            let th = start + (s as f32 / steps as f32) * sweep;
+                            pos2(ic.x + r * th.cos(), ic.y + r * th.sin())
+                        })
+                        .collect();
+                    ui.painter().add(Shape::Path(eframe::epaint::PathShape {
+                        points: arc,
+                        closed: false,
+                        fill: Color32::TRANSPARENT,
+                        stroke: stroke.into(),
+                    }));
+                    let tip_th = start + sweep;
+                    let tip = pos2(ic.x + r * tip_th.cos(), ic.y + r * tip_th.sin());
+                    let tang = vec2(-tip_th.sin(), tip_th.cos());
+                    let rad_dir = vec2(tip_th.cos(), tip_th.sin());
+                    ui.painter().line_segment([tip, tip - tang * 4.2 + rad_dir * 2.8], stroke);
+                    ui.painter().line_segment([tip, tip - tang * 4.2 - rad_dir * 2.8], stroke);
+                }
+
+                let text_pos = pos2(ic.x + icon_sz * 0.5 + gap, rect.center().y - galley.rect.height() * 0.5);
+                ui.painter().galley(text_pos, galley, ink);
+                describe(&resp, text_lbl);
+                resp
+            };
+
+            let rep_r = Rect::from_center_size(pos2(card.center().x - 82.0, btn_y), vec2(146.0, 34.0));
+            if draw_wrap_vector_btn(rep_r, Id::new("story-replay-btn"), false, "Replay Wrap", false).clicked() {
+                out.push(Action::WrapStorySlide(-(story.slide as isize)));
+            }
+            let close_finish_r = Rect::from_center_size(pos2(card.center().x + 82.0, btn_y), vec2(146.0, 34.0));
+            if draw_wrap_vector_btn(close_finish_r, Id::new("story-close-finish-btn"), true, "Close", true).clicked() {
+                out.push(Action::CloseWrapStory);
+            }
+        }
+    }
+
+    ui.data_mut(|d| d.insert_temp(pb_id, pb));
+    bg_tint
+}
+
+fn draw_scheduled_wrap_banner(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    saved: &crate::app::Saved,
+    pad: f32,
+    width: f32,
+    pal_color: Color32,
+    is_light: bool,
+    allow_dismiss: bool,
+) {
+    let now_secs = crate::wrap::unix_secs_now();
+    let offset_secs = crate::wrap::local_utc_offset_secs();
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+
+    if let Some(year) = crate::wrap::active_yearly_wrap_window(now_secs, offset_secs) {
+        let dismiss_id = Id::new(("wrap-dismiss-year", year, allow_dismiss));
+        if !(allow_dismiss && ui.data(|d| d.get_temp::<bool>(dismiss_id)).unwrap_or(false)) {
+            let has_data = saved
+                .monthly_wraps
+                .iter()
+                .any(|w| w.month_key / 100 == year && (w.plays > 0 || w.listen_ms > 0));
+            if has_data {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+                let b_rect = Rect::from_min_size(pos2(row.left() + pad, row.top()), vec2(width, 50.0));
+                ui.painter().rect_filled(b_rect, 12.0, pal_color.gamma_multiply(0.14));
+                ui.painter().rect_stroke(b_rect, 12.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.42)), StrokeKind::Inside);
+                label(
+                    ui,
+                    pos2(b_rect.left() + 18.0, b_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &format!("Your {year} Yearly Wrap is ready — view top artists, songs & highlights"),
+                    medium(13.0),
+                    t_color,
+                    (width - 180.0).max(140.0),
+                );
+                let mut rx = b_rect.right() - 12.0;
+                if allow_dismiss {
+                    let x_rect = Rect::from_center_size(pos2(rx - 10.0, b_rect.center().y), Vec2::splat(24.0));
+                    if icon_button(ui, x_rect, Id::new(("dismiss-y-banner", year)), icon::X, glyph(13.0), MUTED, "Dismiss").clicked() {
+                        ui.data_mut(|d| d.insert_temp(dismiss_id, true));
+                    }
+                    rx -= 30.0;
+                }
+                let open_r = Rect::from_min_size(pos2(rx - 112.0, b_rect.center().y - 14.0), vec2(112.0, 28.0));
+                if stats_pill_button(ui, open_r, Id::new(("banner-open-y", allow_dismiss)), None, "Open Wrap", true, pal_color, is_light).clicked() {
+                    cx.out.push(Action::SetWrapYear(year));
+                    cx.out.push(Action::Go(Route::Stats));
+                }
+                ui.add_space(16.0);
+            }
+        }
+    }
+
+    if let Some(mk) = crate::wrap::active_monthly_wrap_window(now_secs, offset_secs) {
+        let dismiss_id = Id::new(("wrap-dismiss-month", mk, allow_dismiss));
+        if !(allow_dismiss && ui.data(|d| d.get_temp::<bool>(dismiss_id)).unwrap_or(false)) {
+            let has_data = saved
+                .monthly_wraps
+                .iter()
+                .any(|w| w.month_key == mk && (w.plays > 0 || w.listen_ms > 0));
+            if has_data {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+                let b_rect = Rect::from_min_size(pos2(row.left() + pad, row.top()), vec2(width, 50.0));
+                ui.painter().rect_filled(b_rect, 12.0, pal_color.gamma_multiply(0.12));
+                ui.painter().rect_stroke(b_rect, 12.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35)), StrokeKind::Inside);
+                let m_label = crate::wrap::format_month_key(mk);
+                label(
+                    ui,
+                    pos2(b_rect.left() + 18.0, b_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &format!("Your {m_label} Monthly Recap is ready — view top artists, songs & highlights"),
+                    medium(13.0),
+                    t_color,
+                    (width - 180.0).max(140.0),
+                );
+                let mut rx = b_rect.right() - 12.0;
+                if allow_dismiss {
+                    let x_rect = Rect::from_center_size(pos2(rx - 10.0, b_rect.center().y), Vec2::splat(24.0));
+                    if icon_button(ui, x_rect, Id::new(("dismiss-m-banner", mk)), icon::X, glyph(13.0), MUTED, "Dismiss").clicked() {
+                        ui.data_mut(|d| d.insert_temp(dismiss_id, true));
+                    }
+                    rx -= 30.0;
+                }
+                let open_r = Rect::from_min_size(pos2(rx - 116.0, b_rect.center().y - 14.0), vec2(116.0, 28.0));
+                if stats_pill_button(ui, open_r, Id::new(("banner-open-m", allow_dismiss)), None, "Open Recap", true, pal_color, is_light).clicked() {
+                    cx.out.push(Action::SetWrapMonth(mk));
+                    cx.out.push(Action::Go(Route::Stats));
+                }
+                ui.add_space(16.0);
+            }
+        }
+    }
+}
+
+fn stats_view(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    saved: &crate::app::Saved,
+    view_mode: crate::wrap::StatsViewMode,
+    selected_month: Option<u32>,
+    selected_year: Option<u32>,
+) {
+    let full = ui.available_width();
+    let pad = 24.0;
+    let width = (full - 2.0 * pad).max(640.0);
+    let is_light = saved.theme_mode == ThemeMode::Light;
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    let pal_color = saved.theme_palette.color();
+
+    let now_secs = crate::wrap::unix_secs_now();
+    let offset_secs = crate::wrap::local_utc_offset_secs();
+    let months = crate::wrap::available_months(saved, now_secs, offset_secs);
+    let years = crate::wrap::available_years(saved, now_secs, offset_secs);
+    let window_month = crate::wrap::active_monthly_wrap_window(now_secs, offset_secs);
+    let window_year = crate::wrap::active_yearly_wrap_window(now_secs, offset_secs);
+    let active_month = selected_month
+        .or(window_month)
+        .unwrap_or_else(|| months.first().copied().unwrap_or(202612));
+    let active_year = selected_year
+        .or(window_year)
+        .unwrap_or_else(|| years.first().copied().unwrap_or(2026));
+
+    ui.add_space(8.0);
+
+    // 1. Header: Title on left + Mode Switcher [Overview | Monthly | Yearly] top-right
+    // Matches pre-wrap vertical gap (48px header + 16px space) before the Giant Stat Display.
+    let (head_rect, _) = ui.allocate_exact_size(vec2(full, 48.0), Sense::hover());
+    let title_pos = pos2(head_rect.left() + pad, head_rect.center().y);
+    let page_title = match view_mode {
+        crate::wrap::StatsViewMode::Overview => "Listening stats",
+        crate::wrap::StatsViewMode::Monthly => "Monthly Recap",
+        crate::wrap::StatsViewMode::Yearly => "Yearly Wrap",
+    };
+    label(ui, title_pos, Align2::LEFT_CENTER, page_title, bold(28.0), t_color, 260.0);
+
+    let right_edge = head_rect.left() + pad + width;
+    let mode_pills = [
+        (crate::wrap::StatsViewMode::Overview, "Overview", 84.0),
+        (crate::wrap::StatsViewMode::Monthly, "Monthly", 78.0),
+        (crate::wrap::StatsViewMode::Yearly, "Yearly", 72.0),
+    ];
+    let total_modes_w: f32 =
+        mode_pills.iter().map(|(_, _, w)| *w).sum::<f32>() + (mode_pills.len() as f32 - 1.0) * 6.0;
+    let mut mx = right_edge - total_modes_w;
+    for (mode, name, pw) in mode_pills {
+        let rect = Rect::from_min_size(pos2(mx, head_rect.center().y - 14.0), vec2(pw, 28.0));
+        if stats_pill_button(ui, rect, Id::new(("stats-mode-pill", name)), None, name, view_mode == mode, pal_color, is_light).clicked() {
+            cx.out.push(Action::SetStatsViewMode(mode));
+        }
+        mx += pw + 6.0;
+    }
+
+    // Compact secondary timeframe row directly beneath [Overview | Monthly | Yearly] on the right
+    let sub_pills_y = head_rect.center().y + 20.0;
+    match view_mode {
+        crate::wrap::StatsViewMode::Overview => {
+            let filter_pills = [
+                (crate::app::StatsPeriod::SevenDays, "7 days", 58.0),
+                (crate::app::StatsPeriod::ThirtyDays, "30 days", 62.0),
+                (crate::app::StatsPeriod::TwelveMonths, "12 months", 74.0),
+                (crate::app::StatsPeriod::AllTime, "All time", 58.0),
+            ];
+            let total_filter_w: f32 =
+                filter_pills.iter().map(|(_, _, w)| *w).sum::<f32>() + (filter_pills.len() as f32 - 1.0) * 5.0;
+            let mut px = right_edge - total_filter_w;
+            for (period, name, pw) in filter_pills {
+                let p_rect = Rect::from_min_size(pos2(px, sub_pills_y), vec2(pw, 22.0));
+                if stats_pill_button_sized(ui, p_rect, Id::new(("stat-period-pill", name)), None, name, saved.stats_filter == period, pal_color, is_light, 11.0).clicked() {
+                    cx.out.push(Action::SetStatsPeriod(period));
+                }
+                px += pw + 5.0;
+            }
+        }
+        crate::wrap::StatsViewMode::Monthly => {
+            let shown_months: Vec<u32> = months.iter().take(5).copied().collect();
+            if !shown_months.is_empty() {
+                let pill_w = 76.0;
+                let total_w = shown_months.len() as f32 * pill_w + (shown_months.len().saturating_sub(1) as f32) * 5.0;
+                let mut px = right_edge - total_w;
+                for mk in shown_months {
+                    let lbl = crate::wrap::format_month_short_key(mk);
+                    let p_rect = Rect::from_min_size(pos2(px, sub_pills_y), vec2(pill_w, 22.0));
+                    if stats_pill_button_sized(ui, p_rect, Id::new(("stat-month-pill", mk)), None, &lbl, active_month == mk, pal_color, is_light, 11.0).clicked() {
+                        cx.out.push(Action::SetWrapMonth(mk));
+                    }
+                    px += pill_w + 5.0;
+                }
+            }
+        }
+        crate::wrap::StatsViewMode::Yearly => {
+            let shown_years: Vec<u32> = years.iter().take(5).copied().collect();
+            if !shown_years.is_empty() {
+                let pill_w = 58.0;
+                let total_w = shown_years.len() as f32 * pill_w + (shown_years.len().saturating_sub(1) as f32) * 5.0;
+                let mut px = right_edge - total_w;
+                for y in shown_years {
+                    let lbl = y.to_string();
+                    let p_rect = Rect::from_min_size(pos2(px, sub_pills_y), vec2(pill_w, 22.0));
+                    if stats_pill_button_sized(ui, p_rect, Id::new(("stat-year-pill", y)), None, &lbl, active_year == y, pal_color, is_light, 11.0).clicked() {
+                        cx.out.push(Action::SetWrapYear(y));
+                    }
+                    px += pill_w + 5.0;
+                }
+            }
+        }
+    }
+
+    match view_mode {
+        crate::wrap::StatsViewMode::Monthly => {
+            ui.add_space(24.0);
+            let scope = crate::wrap::WrapScope::Month(active_month);
+            let summary = crate::wrap::compute_wrap_summary(saved, scope, now_secs, offset_secs);
+            wrap_bento_view(ui, cx, saved, full, pad, width, &summary, scope, pal_color, is_light);
+        }
+        crate::wrap::StatsViewMode::Yearly => {
+            ui.add_space(24.0);
+            let scope = crate::wrap::WrapScope::Year(active_year);
+            let summary = crate::wrap::compute_wrap_summary(saved, scope, now_secs, offset_secs);
+            wrap_bento_view(ui, cx, saved, full, pad, width, &summary, scope, pal_color, is_light);
+        }
+        crate::wrap::StatsViewMode::Overview => {
+            ui.add_space(16.0);
+            let summary = crate::wrap::compute_wrap_summary(saved, crate::wrap::WrapScope::Period(saved.stats_filter), now_secs, offset_secs);
+
+            // Hero Time Display
+            let total_secs = summary.total_listen_ms / 1000;
+            let hours = total_secs / 3600;
+            let mins = (total_secs % 3600) / 60;
+            let (stat_row, _) = ui.allocate_exact_size(vec2(full, 68.0), Sense::hover());
+            let row_left = stat_row.left() + pad;
+            let (num_str, unit_str) = if hours > 0 { (format!("{hours} h {mins}"), "m") } else { (format!("{mins}"), "m") };
+            let num_galley = ui.painter().layout_no_wrap(num_str, bold(56.0), t_color);
+            let num_w = num_galley.rect.width();
+            ui.painter().galley(pos2(row_left, stat_row.top() + 4.0), num_galley, t_color);
+            ui.painter().text(pos2(row_left + num_w + 6.0, stat_row.bottom() - 14.0), Align2::LEFT_BOTTOM, unit_str, sans(24.0), m_color);
+
+            let (sub_row, _) = ui.allocate_exact_size(vec2(full, 22.0), Sense::hover());
+            label(ui, pos2(sub_row.left() + pad, sub_row.center().y), Align2::LEFT_CENTER, &summary.subtitle, sans(13.5), m_color, width);
+            ui.add_space(16.0);
+
+            draw_scheduled_wrap_banner(ui, cx, saved, pad, width, pal_color, is_light, false);
+
+            draw_metric_cards_row(ui, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(26.0);
+            draw_activity_chart(ui, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(28.0);
+            draw_top_artists_and_tracks(ui, cx, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(28.0);
+            draw_top_albums_shelf(ui, cx, full, pad, width, &summary, pal_color, is_light);
+            draw_daypart_and_heatmap(ui, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(16.0);
+
+            if saved.stats_total_plays > 0 || saved.stats_total_listen_ms > 0 {
+                let footer_scope = if let Some(y) = window_year {
+                    crate::wrap::WrapScope::Year(y)
+                } else {
+                    crate::wrap::WrapScope::Month(active_month)
+                };
+                let footer_label = if let Some(y) = window_year {
+                    format!("Your {y} Interactive Wrap")
+                } else {
+                    format!("Your {} Interactive Wrap", crate::wrap::format_month_key(active_month))
+                };
+                draw_wrap_footer_cta(ui, cx, full, pad, width, footer_scope, &footer_label, pal_color, is_light);
+            }
+            ui.add_space(12.0);
+
+            // Footer
+            let (foot_row, _) = ui.allocate_exact_size(vec2(full, 36.0), Sense::hover());
+            let f_left = foot_row.left() + pad;
+            let f_right = f_left + width;
+            ui.painter().text(pos2(f_left, foot_row.center().y), Align2::LEFT_CENTER, "Counted on this device from what you play in AURI. Nothing is sent anywhere.", sans(11.5), m_color);
+
+            let clear_btn_rect = Rect::from_center_size(pos2(f_right - 80.0, foot_row.center().y), vec2(150.0, 28.0));
+            let cl_resp = ui.interact(clear_btn_rect, Id::new("stat-clear-history-btn"), Sense::click());
+            let cl_hov = hover_of(ui, &cl_resp);
+            ui.painter().rect_filled(clear_btn_rect, 6.0, veil(0.04 + 0.05 * cl_hov));
+            let cl_col = if cl_hov > 0.1 { Color32::from_rgb(244, 63, 94) } else { m_color };
+            ui.painter().text(pos2(clear_btn_rect.left() + 14.0, clear_btn_rect.center().y), Align2::CENTER_CENTER, icon::TRASH, glyph(13.0), cl_col);
+            label(ui, pos2(clear_btn_rect.left() + 26.0, clear_btn_rect.center().y), Align2::LEFT_CENTER, "Clear listening history", sans(11.5), cl_col, 120.0);
+            if cl_resp.clicked() {
+                cx.out.push(Action::ClearStats);
+            }
+            ui.add_space(40.0);
+        }
+    }
 }
 
 fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
