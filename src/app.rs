@@ -1662,6 +1662,7 @@ pub enum Action {
     SetMiniVariant(MiniVariant),
     ToggleMiniLock,
     CheckUpdate,
+    FetchReleaseHistory,
     SetBarLayout(BarLayout),
     SetBarBackdrop(crate::app::PanelBackdrop),
     SetQueueBackdrop(crate::app::PanelBackdrop),
@@ -1799,6 +1800,7 @@ pub enum Event {
     LikeRejected(Item, String),
     Cover(String, Option<String>),
     Release { version: String, notes: Vec<String> },
+    ReleaseHistory(Vec<ReleaseHistoryItem>),
     Updated(Result<PathBuf, String>),
     UpdateProgress(crate::update::Progress),
     Pressed(Action),
@@ -1823,6 +1825,13 @@ pub struct PendingPlay {
     pub item: Item,
     pub accumulated_ms: u64,
     pub qualified: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReleaseHistoryItem {
+    pub tag: String,
+    pub summary: String,
+    pub url: String,
 }
 
 pub struct App {
@@ -1931,6 +1940,9 @@ pub struct App {
     consecutive_skips: usize,
     pub audio_devices: Vec<String>,
     pub last_device_scan: Instant,
+    pub release_history: Vec<ReleaseHistoryItem>,
+    pub release_history_loading: bool,
+    pub release_history_loaded: bool,
     restart: Option<PathBuf>,
 }
 
@@ -2065,6 +2077,9 @@ impl App {
             updating: false,
             update_dialog_open: false,
             update_progress: None,
+            release_history: Vec::new(),
+            release_history_loading: false,
+            release_history_loaded: false,
             discord_linked: None,
             hotkey_taken: Vec::new(),
             recording: None,
@@ -3032,6 +3047,11 @@ impl App {
                     self.update_notes = notes;
                     self.update_dialog_open = true;
                 }
+                Event::ReleaseHistory(items) => {
+                    self.release_history = items;
+                    self.release_history_loading = false;
+                    self.release_history_loaded = true;
+                }
                 Event::Updated(Ok(program)) => {
                     self.restart = Some(program);
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3938,6 +3958,19 @@ impl App {
                     }
                     ctx.request_repaint();
                 });
+            }
+            Action::FetchReleaseHistory => {
+                if !self.release_history_loading {
+                    self.release_history_loading = true;
+                    let sender = self.sender.clone();
+                    let ctx = self.ctx.clone();
+                    std::thread::spawn(move || {
+                        let agent = ureq::agent();
+                        let items = fetch_release_history(&agent);
+                        let _ = sender.send(Event::ReleaseHistory(items));
+                        ctx.request_repaint();
+                    });
+                }
             }
             Action::SetStorageDir(dir) => {
                 self.saved.storage_dir = dir;
@@ -5207,6 +5240,66 @@ fn fetch_latest_release(agent: &ureq::Agent) -> Option<Event> {
     let latest = agent.head(LATEST_RELEASE).call().ok()?;
     let version = newer_version(latest.get_url(), VERSION)?;
     Some(Event::Release { version, notes: Vec::new() })
+}
+
+fn fetch_release_history(agent: &ureq::Agent) -> Vec<ReleaseHistoryItem> {
+    const GITHUB_API_RELEASES: &str = "https://api.github.com/repos/SuryakiranMK/AURI/releases?per_page=12";
+    let Ok(resp) = agent.get(GITHUB_API_RELEASES).set("User-Agent", "AURI-Desktop").call() else {
+        return Vec::new();
+    };
+    let Ok(json) = resp.into_json::<serde_json::Value>() else {
+        return Vec::new();
+    };
+    let Some(arr) = json.as_array() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for rel in arr {
+        let Some(tag) = rel["tag_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let url = rel["html_url"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{}/releases/tag/{}", env!("CARGO_PKG_REPOSITORY"), tag));
+
+        let raw_name = rel["name"].as_str().unwrap_or("").trim();
+        let cleaned_name = raw_name
+            .strip_prefix("AURI ")
+            .unwrap_or(raw_name)
+            .strip_prefix("release: ")
+            .unwrap_or(raw_name)
+            .trim();
+        let stripped_tag = cleaned_name
+            .strip_prefix(tag)
+            .unwrap_or(cleaned_name)
+            .trim_start_matches(|c: char| c == ' ' || c == '—' || c == '-' || c == ':')
+            .trim();
+
+        let summary = if !stripped_tag.is_empty() && stripped_tag != raw_name.trim_start_matches("AURI ") {
+            stripped_tag.to_string()
+        } else {
+            rel["body"]
+                .as_str()
+                .and_then(|b| {
+                    b.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("SHA-256"))
+                        .map(|l| l.trim_start_matches(|c| c == '-' || c == '*' || c == '•' || c == ' ').replace("**", ""))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("AURI {tag} release"))
+        };
+
+        out.push(ReleaseHistoryItem {
+            tag: tag.to_string(),
+            summary,
+            url,
+        });
+    }
+    out
 }
 
 fn reorder(queue: &mut Vec<Item>, upcoming: usize, from: usize, gap: usize) -> bool {
