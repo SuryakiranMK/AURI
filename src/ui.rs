@@ -8090,45 +8090,166 @@ fn storage_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
 
 fn about_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
     let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
-    settings_card_panel(ui, "about-version", "Application & updates", "Version and live update status.", |ui| {
-        let row = row_base(ui, icon::INFO, "Version", &format!("AURI v{}", crate::VERSION));
-        let btn_w = 130.0;
-        let right_pos = pos2(row.right() - btn_w - 4.0, row.center().y - 14.0);
-        let btn_rect = Rect::from_min_size(right_pos, vec2(btn_w, 28.0));
+    let now = ui.input(|i| i.time);
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
 
+    // 1. Hero Brand & Updates Card (AURI Mobile style + animated Wrap-like living backdrop)
+    settings_card_panel(ui, "about-hero", "About AURI", "Minimalist, Gaming-First Desktop Music Player.", |ui| {
+        let hero_w = ui.available_width();
+        let (hero_r, _) = ui.allocate_exact_size(vec2(hero_w, 174.0), Sense::hover());
+
+        // Clipped custom living animation layer behind the Hero card content
+        let bg_painter = ui.painter().with_clip_rect(hero_r.expand2(vec2(8.0, 6.0)));
+        let orb_l = pos2(
+            hero_r.left() + hero_r.width() * 0.22 + (now * 0.45).cos() as f32 * 34.0,
+            hero_r.center().y + (now * 0.35).sin() as f32 * 22.0,
+        );
+        let orb_r = pos2(
+            hero_r.left() + hero_r.width() * 0.78 + (now * 0.38).sin() as f32 * 36.0,
+            hero_r.center().y + (now * 0.31).cos() as f32 * 22.0,
+        );
+        for mul in [1.0_f32, 0.62, 0.35] {
+            bg_painter.circle_filled(orb_l, 115.0 * mul, accent.gamma_multiply(0.055 / mul));
+            bg_painter.circle_filled(orb_r, 105.0 * mul, accent.lerp_to_gamma(Color32::WHITE, 0.25).gamma_multiply(0.04 / mul));
+        }
+        paint_harmonic_waves(
+            &bg_painter,
+            hero_r.expand2(vec2(12.0, 0.0)),
+            now,
+            accent,
+            accent.lerp_to_gamma(Color32::WHITE, 0.35),
+        );
+        paint_floating_music_icons(
+            &bg_painter,
+            hero_r.expand2(vec2(8.0, 4.0)),
+            now,
+            accent,
+            Color32::WHITE.gamma_multiply(0.55),
+            false,
+        );
+
+        // Real AURI app icon texture cached once in egui memory (no red circle underneath)
+        let logo_id = Id::new("auri-about-emblem-tex");
+        let logo_tex = ui.ctx().data(|d| d.get_temp::<TextureHandle>(logo_id)).unwrap_or_else(|| {
+            let icon = app_icon();
+            let img = ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+            let tex = ui.ctx().load_texture("auri-about-emblem", img, TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(logo_id, tex.clone()));
+            tex
+        });
+
+        let float_y = (now * 1.5).sin() as f32 * 2.5;
+        let emblem_c = pos2(hero_r.center().x, hero_r.top() + 36.0 + float_y);
+        let emblem_rect = Rect::from_center_size(emblem_c, Vec2::splat(52.0));
+        egui::Image::from_texture((logo_tex.id(), emblem_rect.size()))
+            .corner_radius(12.0)
+            .paint_at(ui, emblem_rect);
+
+        ui.painter().text(pos2(hero_r.center().x, hero_r.top() + 86.0), Align2::CENTER_CENTER, "AURI", bold(22.0), TEXT);
+
+        let ver_text = format!("v{}", crate::VERSION);
+        let ver_galley = ui.painter().layout_no_wrap(ver_text.clone(), bold(11.0), accent);
+        let ver_w = ver_galley.rect.width() + 18.0;
+        let ver_rect = Rect::from_center_size(pos2(hero_r.center().x, hero_r.top() + 112.0), vec2(ver_w, 20.0));
+        ui.painter().rect_filled(ver_rect, 10.0, accent.gamma_multiply(0.18));
+        ui.painter().text(ver_rect.center(), Align2::CENTER_CENTER, &ver_text, bold(11.0), accent);
+
+        // Action pills: Update Check + GitHub Repo
+        let btn_y = hero_r.bottom() - 28.0;
+        let upd_rect = Rect::from_min_size(pos2(hero_r.center().x - 134.0, btn_y), vec2(146.0, 28.0));
         if app.updating {
-            let resp = ui.interact(btn_rect, Id::new("about-update-install-btn"), Sense::click());
+            let resp = ui.interact(upd_rect, Id::new("about-update-install-btn"), Sense::click());
             let hov = hover_of(ui, &resp);
-            ui.painter().rect_filled(btn_rect, 6.0, accent.lerp_to_gamma(Color32::WHITE, 0.15 * hov));
+            ui.painter().rect_filled(upd_rect, 14.0, accent.lerp_to_gamma(Color32::WHITE, 0.15 * hov));
             let pct = app.update_progress.as_ref().map(|p| p.percent).unwrap_or(0.01).clamp(0.0, 1.0);
             let label_txt = format!("Updating ({:.0}%)", pct * 100.0);
-            ui.painter().text(btn_rect.center(), Align2::CENTER_CENTER, &label_txt, bold(11.0), contrast_text_for(accent));
-            let fill_w = btn_rect.width() * pct;
-            let bar_rect = Rect::from_min_max(
-                pos2(btn_rect.left(), btn_rect.bottom() - 2.5),
-                pos2(btn_rect.left() + fill_w, btn_rect.bottom()),
-            );
-            ui.painter().rect_filled(bar_rect, 1.0, Color32::WHITE.gamma_multiply(0.8));
+            ui.painter().text(upd_rect.center(), Align2::CENTER_CENTER, &label_txt, bold(11.0), contrast_text_for(accent));
             if resp.clicked() {
                 out.push(Action::OpenUpdateDialog);
             }
         } else if app.update.is_some() {
-            let resp = ui.interact(btn_rect, Id::new("about-update-install-btn"), Sense::click());
+            let resp = ui.interact(upd_rect, Id::new("about-update-install-btn"), Sense::click());
             let hov = hover_of(ui, &resp);
-            ui.painter().rect_filled(btn_rect, 6.0, accent.lerp_to_gamma(Color32::WHITE, 0.15 * hov));
-            ui.painter().text(btn_rect.center(), Align2::CENTER_CENTER, "Update Available", bold(11.0), contrast_text_for(accent));
+            ui.painter().rect_filled(upd_rect, 14.0, accent.lerp_to_gamma(Color32::WHITE, 0.15 * hov));
+            ui.painter().text(upd_rect.center(), Align2::CENTER_CENTER, "Update Available", bold(11.0), contrast_text_for(accent));
             if resp.clicked() {
                 out.push(Action::OpenUpdateDialog);
             }
         } else {
-            let resp = ui.interact(btn_rect, Id::new("about-check-update-btn"), Sense::click());
+            let resp = ui.interact(upd_rect, Id::new("about-check-update-btn"), Sense::click());
             let hov = hover_of(ui, &resp);
-            ui.painter().rect_filled(btn_rect, 6.0, veil(0.06 + 0.05 * hov));
-            ui.painter().rect_stroke(btn_rect, 6.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
-            ui.painter().text(btn_rect.center(), Align2::CENTER_CENTER, "Check for Updates", medium(11.0), if hov > 0.1 { TEXT } else { MUTED });
+            ui.painter().rect_filled(upd_rect, 14.0, veil(0.06 + 0.05 * hov));
+            ui.painter().rect_stroke(upd_rect, 14.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+            ui.painter().text(upd_rect.center(), Align2::CENTER_CENTER, "Check for Updates", medium(11.0), if hov > 0.1 { TEXT } else { MUTED });
             if resp.clicked() {
                 out.push(Action::CheckUpdate);
             }
+        }
+
+        let gh_rect = Rect::from_min_size(pos2(upd_rect.right() + 10.0, btn_y), vec2(112.0, 28.0));
+        if history_action_pill(
+            ui,
+            gh_rect,
+            Id::new("about-repo-btn"),
+            icon::GLOBE,
+            "GitHub",
+            accent,
+            TEXT,
+            veil(0.05),
+            veil(0.12),
+        )
+        .clicked()
+        {
+            ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/SuryakiranMK/AURI"));
+        }
+    });
+
+    // 2. Creator & Contributor Card (AURI Mobile CollaboratorsList style)
+    settings_card_panel(ui, "about-creator", "Creator & contributor", "Built and maintained with care.", |ui| {
+        let (card_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::click());
+        let hov = hover_of(ui, &resp);
+        ui.painter().rect_filled(card_r, 16.0, veil(0.04 + 0.04 * hov));
+        ui.painter().rect_stroke(
+            card_r,
+            16.0,
+            Stroke::new(1.0_f32, if hov > 0.1 { accent.gamma_multiply(0.45) } else { veil(0.08) }),
+            StrokeKind::Inside,
+        );
+
+        let av_center = pos2(card_r.left() + 36.0, card_r.center().y);
+        circular_artwork(
+            ui,
+            &app.art,
+            "https://avatars.githubusercontent.com/u/166158653?v=4",
+            av_center,
+            22.0,
+            Color32::WHITE,
+            Stroke::NONE,
+            icon::USER,
+        );
+
+        let tx = av_center.x + 34.0;
+        label(ui, pos2(tx, card_r.center().y - 10.0), Align2::LEFT_CENTER, "Suryakiran M K", bold(15.0), TEXT, card_r.width() - 180.0);
+        label(
+            ui,
+            pos2(tx, card_r.center().y + 11.0),
+            Align2::LEFT_CENTER,
+            "Creator & Lead Developer · @SuryakiranMK",
+            sans(12.0),
+            MUTED,
+            card_r.width() - 180.0,
+        );
+
+        let pill_r = Rect::from_min_size(pos2(card_r.right() - 102.0, card_r.center().y - 14.0), vec2(90.0, 28.0));
+        ui.painter().rect_filled(pill_r, 14.0, veil(0.06 + 0.05 * hov));
+        ui.painter().rect_stroke(pill_r, 14.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+        let pcol = if hov > 0.1 { accent } else { MUTED };
+        ui.painter().text(pos2(pill_r.center().x - 10.0, pill_r.center().y), Align2::CENTER_CENTER, "GitHub", medium(11.0), pcol);
+        ui.painter().text(pos2(pill_r.right() - 14.0, pill_r.center().y), Align2::CENTER_CENTER, icon::ARROW_UP_RIGHT, glyph(11.5), pcol);
+
+        describe(&resp, "Open Suryakiran M K's GitHub profile");
+        if resp.clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/SuryakiranMK"));
         }
     });
 
@@ -8231,38 +8352,8 @@ fn about_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
         }
     });
 
-    settings_card_panel(ui, "about-audio", "High-fidelity audio engine", "Pure-Rust decoding and DSP pipeline.", |ui| {
-        row_base(
-            ui,
-            icon::SPEAKER_HIGH,
-            "Opus & Symphonia multi-stream decoder",
-            "Native 160 kbps Opus and 70 kbps Data-Saver streaming through the Rodio sink.",
-        );
-        row_base(
-            ui,
-            icon::SLIDERS,
-            "10-band biquad IIR DSP equalizer",
-            "Peak & shelving filters with software pre-amp and a real-time loudness normalizer.",
-        );
-    });
-
-    settings_card_panel(ui, "about-overlay", "Desktop overlay & gaming architecture", "Focus-free floating HUD technology.", |ui| {
-        row_base(
-            ui,
-            icon::PICTURE_IN_PICTURE,
-            "Pure Win32 desktop overlay HUD",
-            "ITaskbarList3 deletion, WS_EX_TOOLWINDOW and WS_EX_NOACTIVATE for a focus-free HUD.",
-        );
-        row_base(
-            ui,
-            icon::LIGHTNING,
-            "Esports & gaming mode engine",
-            "Automatic crossfade bypass, frame throttling and aggressive RAM purges for 0% FPS impact.",
-        );
-    });
-
     ui.label(
-        RichText::new("AURI is open source and updates directly from github.com/SuryakiranMK/AURI.")
+        RichText::new("MIT License · Open source on github.com/SuryakiranMK/AURI")
             .font(sans(12.0))
             .color(FAINT),
     );
@@ -10576,4 +10667,4454 @@ fn draw_scheduled_wrap_banner(
                     }
                     rx -= 30.0;
                 }
-... [truncated for diff preview]
+                let open_r = Rect::from_min_size(pos2(rx - 116.0, b_rect.center().y - 14.0), vec2(116.0, 28.0));
+                if stats_pill_button(ui, open_r, Id::new(("banner-open-m", allow_dismiss)), None, "Open Recap", true, pal_color, is_light).clicked() {
+                    cx.out.push(Action::SetWrapMonth(mk));
+                    cx.out.push(Action::Go(Route::Stats));
+                }
+                ui.add_space(16.0);
+            }
+        }
+    }
+}
+
+fn stats_view(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    saved: &crate::app::Saved,
+    view_mode: crate::wrap::StatsViewMode,
+    selected_month: Option<u32>,
+    selected_year: Option<u32>,
+) {
+    let full = ui.available_width();
+    let pad = 24.0;
+    let width = (full - 2.0 * pad).max(640.0);
+    let is_light = saved.theme_mode == ThemeMode::Light;
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    let pal_color = saved.theme_palette.color();
+
+    let now_secs = crate::wrap::unix_secs_now();
+    let offset_secs = crate::wrap::local_utc_offset_secs();
+    let months = crate::wrap::available_months(saved, now_secs, offset_secs);
+    let years = crate::wrap::available_years(saved, now_secs, offset_secs);
+    let window_month = crate::wrap::active_monthly_wrap_window(now_secs, offset_secs);
+    let window_year = crate::wrap::active_yearly_wrap_window(now_secs, offset_secs);
+    let active_month = selected_month
+        .or(window_month)
+        .unwrap_or_else(|| months.first().copied().unwrap_or(202612));
+    let active_year = selected_year
+        .or(window_year)
+        .unwrap_or_else(|| years.first().copied().unwrap_or(2026));
+
+    ui.add_space(8.0);
+
+    // 1. Header: Title on left + Mode Switcher [Overview | Monthly | Yearly] top-right
+    // Matches pre-wrap vertical gap (48px header + 16px space) before the Giant Stat Display.
+    let (head_rect, _) = ui.allocate_exact_size(vec2(full, 48.0), Sense::hover());
+    let title_pos = pos2(head_rect.left() + pad, head_rect.center().y);
+    let page_title = match view_mode {
+        crate::wrap::StatsViewMode::Overview => "Listening stats",
+        crate::wrap::StatsViewMode::Monthly => "Monthly Recap",
+        crate::wrap::StatsViewMode::Yearly => "Yearly Wrap",
+    };
+    label(ui, title_pos, Align2::LEFT_CENTER, page_title, bold(28.0), t_color, 260.0);
+
+    let right_edge = head_rect.left() + pad + width;
+    let mode_pills = [
+        (crate::wrap::StatsViewMode::Overview, "Overview", 84.0),
+        (crate::wrap::StatsViewMode::Monthly, "Monthly", 78.0),
+        (crate::wrap::StatsViewMode::Yearly, "Yearly", 72.0),
+    ];
+    let total_modes_w: f32 =
+        mode_pills.iter().map(|(_, _, w)| *w).sum::<f32>() + (mode_pills.len() as f32 - 1.0) * 6.0;
+    let mut mx = right_edge - total_modes_w;
+    for (mode, name, pw) in mode_pills {
+        let rect = Rect::from_min_size(pos2(mx, head_rect.center().y - 14.0), vec2(pw, 28.0));
+        if stats_pill_button(ui, rect, Id::new(("stats-mode-pill", name)), None, name, view_mode == mode, pal_color, is_light).clicked() {
+            cx.out.push(Action::SetStatsViewMode(mode));
+        }
+        mx += pw + 6.0;
+    }
+
+    // Compact secondary timeframe row directly beneath [Overview | Monthly | Yearly] on the right
+    let sub_pills_y = head_rect.center().y + 20.0;
+    match view_mode {
+        crate::wrap::StatsViewMode::Overview => {
+            let filter_pills = [
+                (crate::app::StatsPeriod::SevenDays, "7 days", 58.0),
+                (crate::app::StatsPeriod::ThirtyDays, "30 days", 62.0),
+                (crate::app::StatsPeriod::TwelveMonths, "12 months", 74.0),
+                (crate::app::StatsPeriod::AllTime, "All time", 58.0),
+            ];
+            let total_filter_w: f32 =
+                filter_pills.iter().map(|(_, _, w)| *w).sum::<f32>() + (filter_pills.len() as f32 - 1.0) * 5.0;
+            let mut px = right_edge - total_filter_w;
+            for (period, name, pw) in filter_pills {
+                let p_rect = Rect::from_min_size(pos2(px, sub_pills_y), vec2(pw, 22.0));
+                if stats_pill_button_sized(ui, p_rect, Id::new(("stat-period-pill", name)), None, name, saved.stats_filter == period, pal_color, is_light, 11.0).clicked() {
+                    cx.out.push(Action::SetStatsPeriod(period));
+                }
+                px += pw + 5.0;
+            }
+        }
+        crate::wrap::StatsViewMode::Monthly => {
+            let shown_months: Vec<u32> = months.iter().take(5).copied().collect();
+            if !shown_months.is_empty() {
+                let pill_w = 76.0;
+                let total_w = shown_months.len() as f32 * pill_w + (shown_months.len().saturating_sub(1) as f32) * 5.0;
+                let mut px = right_edge - total_w;
+                for mk in shown_months {
+                    let lbl = crate::wrap::format_month_short_key(mk);
+                    let p_rect = Rect::from_min_size(pos2(px, sub_pills_y), vec2(pill_w, 22.0));
+                    if stats_pill_button_sized(ui, p_rect, Id::new(("stat-month-pill", mk)), None, &lbl, active_month == mk, pal_color, is_light, 11.0).clicked() {
+                        cx.out.push(Action::SetWrapMonth(mk));
+                    }
+                    px += pill_w + 5.0;
+                }
+            }
+        }
+        crate::wrap::StatsViewMode::Yearly => {
+            let shown_years: Vec<u32> = years.iter().take(5).copied().collect();
+            if !shown_years.is_empty() {
+                let pill_w = 58.0;
+                let total_w = shown_years.len() as f32 * pill_w + (shown_years.len().saturating_sub(1) as f32) * 5.0;
+                let mut px = right_edge - total_w;
+                for y in shown_years {
+                    let lbl = y.to_string();
+                    let p_rect = Rect::from_min_size(pos2(px, sub_pills_y), vec2(pill_w, 22.0));
+                    if stats_pill_button_sized(ui, p_rect, Id::new(("stat-year-pill", y)), None, &lbl, active_year == y, pal_color, is_light, 11.0).clicked() {
+                        cx.out.push(Action::SetWrapYear(y));
+                    }
+                    px += pill_w + 5.0;
+                }
+            }
+        }
+    }
+
+    match view_mode {
+        crate::wrap::StatsViewMode::Monthly => {
+            ui.add_space(24.0);
+            let scope = crate::wrap::WrapScope::Month(active_month);
+            let summary = crate::wrap::compute_wrap_summary(saved, scope, now_secs, offset_secs);
+            wrap_bento_view(ui, cx, saved, full, pad, width, &summary, scope, pal_color, is_light);
+        }
+        crate::wrap::StatsViewMode::Yearly => {
+            ui.add_space(24.0);
+            let scope = crate::wrap::WrapScope::Year(active_year);
+            let summary = crate::wrap::compute_wrap_summary(saved, scope, now_secs, offset_secs);
+            wrap_bento_view(ui, cx, saved, full, pad, width, &summary, scope, pal_color, is_light);
+        }
+        crate::wrap::StatsViewMode::Overview => {
+            ui.add_space(16.0);
+            let summary = crate::wrap::compute_wrap_summary(saved, crate::wrap::WrapScope::Period(saved.stats_filter), now_secs, offset_secs);
+
+            // Hero Time Display
+            let total_secs = summary.total_listen_ms / 1000;
+            let hours = total_secs / 3600;
+            let mins = (total_secs % 3600) / 60;
+            let (stat_row, _) = ui.allocate_exact_size(vec2(full, 68.0), Sense::hover());
+            let row_left = stat_row.left() + pad;
+            let (num_str, unit_str) = if hours > 0 { (format!("{hours} h {mins}"), "m") } else { (format!("{mins}"), "m") };
+            let num_galley = ui.painter().layout_no_wrap(num_str, bold(56.0), t_color);
+            let num_w = num_galley.rect.width();
+            ui.painter().galley(pos2(row_left, stat_row.top() + 4.0), num_galley, t_color);
+            ui.painter().text(pos2(row_left + num_w + 6.0, stat_row.bottom() - 14.0), Align2::LEFT_BOTTOM, unit_str, sans(24.0), m_color);
+
+            let (sub_row, _) = ui.allocate_exact_size(vec2(full, 22.0), Sense::hover());
+            label(ui, pos2(sub_row.left() + pad, sub_row.center().y), Align2::LEFT_CENTER, &summary.subtitle, sans(13.5), m_color, width);
+            ui.add_space(16.0);
+
+            draw_scheduled_wrap_banner(ui, cx, saved, pad, width, pal_color, is_light, false);
+
+            draw_metric_cards_row(ui, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(26.0);
+            draw_activity_chart(ui, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(28.0);
+            draw_top_artists_and_tracks(ui, cx, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(28.0);
+            draw_top_albums_shelf(ui, cx, full, pad, width, &summary, pal_color, is_light);
+            draw_daypart_and_heatmap(ui, full, pad, width, &summary, pal_color, is_light);
+            ui.add_space(16.0);
+
+            if saved.stats_total_plays > 0 || saved.stats_total_listen_ms > 0 {
+                let footer_scope = if let Some(y) = window_year {
+                    crate::wrap::WrapScope::Year(y)
+                } else {
+                    crate::wrap::WrapScope::Month(active_month)
+                };
+                let footer_label = if let Some(y) = window_year {
+                    format!("Your {y} Interactive Wrap")
+                } else {
+                    format!("Your {} Interactive Wrap", crate::wrap::format_month_key(active_month))
+                };
+                draw_wrap_footer_cta(ui, cx, full, pad, width, footer_scope, &footer_label, pal_color, is_light);
+            }
+            ui.add_space(12.0);
+
+            // Footer
+            let (foot_row, _) = ui.allocate_exact_size(vec2(full, 36.0), Sense::hover());
+            let f_left = foot_row.left() + pad;
+            let f_right = f_left + width;
+            ui.painter().text(pos2(f_left, foot_row.center().y), Align2::LEFT_CENTER, "Counted on this device from what you play in AURI. Nothing is sent anywhere.", sans(11.5), m_color);
+
+            let stat_clr_id = Id::new("stat-clear-confirm");
+            let stat_armed = is_confirm_armed(ui, stat_clr_id);
+            let clear_w = if stat_armed { 114.0 } else { 156.0 };
+            let clear_btn_rect = Rect::from_min_size(pos2(f_right - clear_w, foot_row.center().y - 14.0), vec2(clear_w, 28.0));
+            let cl_resp = history_action_pill(
+                ui,
+                clear_btn_rect,
+                Id::new("stat-clear-history-btn"),
+                if stat_armed { icon::CHECK } else { icon::TRASH },
+                if stat_armed { "Confirm?" } else { "Clear listening history" },
+                if stat_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+                if stat_armed { Color32::WHITE } else { m_color },
+                if stat_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
+                if stat_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
+            );
+            if confirm_step_clicked(ui, stat_clr_id, &cl_resp, stat_armed) {
+                cx.out.push(Action::ClearStats);
+            }
+            ui.add_space(40.0);
+        }
+    }
+}
+
+fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
+    let area = ui.max_rect();
+    let is_light = app.saved.theme_mode == ThemeMode::Light;
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    let pal_color = app.saved.theme_palette.color();
+
+    ui.painter().vline(area.right() - 0.5, area.y_range(), Stroke::new(1.0_f32, veil(if is_light { 0.12 } else { 0.06 })));
+
+    let is_search = matches!(app.route(), Route::Search(_));
+    let is_library = matches!(app.route(), Route::Liked);
+    let is_history = matches!(app.route(), Route::Recent);
+    let is_settings = matches!(app.route(), Route::Settings(_));
+
+    if anim_w < 110.0 {
+        // --- DOCKED SIDEBAR (Image 1) ---
+        // 1. Expand Arrow Button (round accent circle with > pointing right)
+        let exp_btn_rect = Rect::from_center_size(pos2(area.left() + 30.0, area.top() + 32.0), vec2(30.0, 30.0));
+        let exp_resp = ui.interact(exp_btn_rect, Id::new("docked-expand-btn"), Sense::click());
+        let exp_hov = hover_of(ui, &exp_resp);
+        ui.painter().circle_filled(exp_btn_rect.center(), 14.0, pal_color.gamma_multiply(0.12 + 0.12 * exp_hov));
+        ui.painter().circle_stroke(exp_btn_rect.center(), 14.0, Stroke::new(1.2_f32, pal_color.gamma_multiply(0.70 + 0.30 * exp_hov)));
+        ui.painter().text(exp_btn_rect.center(), Align2::CENTER_CENTER, icon::CARET_RIGHT, solid(14.0), pal_color);
+        describe(&exp_resp, "Expand sidebar");
+        if exp_resp.clicked() {
+            out.push(Action::ToggleSidebar);
+        }
+
+        // 2. Docked Navigation Icons Column
+        let links: [(&str, &str, Route, bool); 6] = [
+            (icon::HOUSE, "Home", Route::Home, *app.route() == Route::Home),
+            (icon::MAGNIFYING_GLASS, "Search", Route::Search(String::new()), is_search),
+            (icon::BOOKMARK_SIMPLE, "Library", Route::Liked, is_library),
+            (icon::CLOCK_COUNTER_CLOCKWISE, "History", Route::Recent, is_history),
+            (icon::CHART_BAR, "Stats", Route::Stats, *app.route() == Route::Stats),
+            (icon::GEAR_SIX, "Settings", Route::Settings(SettingsTab::General), is_settings),
+        ];
+
+        let mut y = area.top() + 76.0;
+        for (sym, name, route, active) in links {
+            let item_rect = Rect::from_center_size(pos2(area.left() + 30.0, y), vec2(38.0, 38.0));
+            let resp = ui.interact(item_rect, Id::new(("dock-nav-item", name)), Sense::click());
+            let hov = hover_of(ui, &resp);
+
+            if active {
+                // Active indicator notch on left edge
+                let notch = Rect::from_min_max(pos2(area.left(), item_rect.top() + 4.0), pos2(area.left() + 4.0, item_rect.bottom() - 4.0));
+                ui.painter().rect_filled(notch, 2.0, pal_color);
+
+                // Active background pill
+                ui.painter().rect_filled(item_rect, 10.0, pal_color.gamma_multiply(0.20));
+                if app.saved.selection_glow {
+                    ui.painter().rect_stroke(item_rect, 10.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.40)), StrokeKind::Inside);
+                }
+                ui.painter().text(item_rect.center(), Align2::CENTER_CENTER, sym, glyph(18.0), pal_color);
+            } else {
+                if hov > 0.05 {
+                    ui.painter().rect_filled(item_rect, 10.0, veil(0.06 * hov));
+                }
+                let icon_col = if hov > 0.1 { t_color } else { m_color };
+                ui.painter().text(item_rect.center(), Align2::CENTER_CENTER, sym, glyph(18.0), icon_col);
+            }
+            describe(&resp, name);
+            if resp.clicked() {
+                out.push(Action::Go(route));
+            }
+            y += 48.0;
+        }
+
+        return;
+    }
+
+    // Top Brand Row: Logo + Theme Light/Dark Toggle + Collapse Sidebar Button
+    let (brand, response) = ui.allocate_exact_size(vec2(area.width(), 72.0), Sense::click());
+    if response.clicked() {
+        out.push(Action::Go(Route::Home));
+    }
+
+    // Collapse Sidebar Button
+    let col_btn_rect = Rect::from_center_size(pos2(brand.right() - 24.0, brand.center().y), vec2(26.0, 26.0));
+    let col_resp = ui.interact(col_btn_rect, Id::new("sidebar-collapse-btn"), Sense::click());
+    let col_hover = hover_of(ui, &col_resp);
+    ui.painter().rect_filled(col_btn_rect, 6.0, veil(0.04 + 0.06 * col_hover));
+    ui.painter().text(col_btn_rect.center(), Align2::CENTER_CENTER, icon::CARET_LEFT, solid(16.0), if col_hover > 0.1 { t_color } else { m_color });
+    describe(&col_resp, "Collapse sidebar");
+    if col_resp.clicked() {
+        out.push(Action::ToggleSidebar);
+    }
+
+    let is_playing = app.playing();
+    let bg_cutout = if is_light { Color32::from_rgb(240, 241, 246) } else { panel_bg_color(&app.saved) };
+    let content_rect = Rect::from_min_max(pos2(brand.left() + 18.0, brand.top() + 8.0), pos2(col_btn_rect.left() - 8.0, brand.bottom() - 8.0));
+    paint_sidebar_brand(ui, content_rect, app.saved.sidebar_brand, t_color, pal_color, m_color, is_playing, is_light, bg_cutout);
+
+    // Navigation Tabs (Image 1): Home, Search, Library, History, Stats, Settings
+    let count = |items: &[Item]| if items.is_empty() { String::new() } else { items.len().to_string() };
+    let is_search = matches!(app.route(), Route::Search(_));
+    let is_library = matches!(app.route(), Route::Liked);
+    let is_history = matches!(app.route(), Route::Recent);
+    let is_settings = matches!(app.route(), Route::Settings(_));
+
+    let links = [
+        (icon::HOUSE, "Home", Route::Home, String::new(), *app.route() == Route::Home),
+        (icon::MAGNIFYING_GLASS, "Search", Route::Search(String::new()), String::new(), is_search),
+        (icon::BOOKMARK_SIMPLE, "Library", Route::Liked, count(&app.saved.liked), is_library),
+        (icon::CLOCK_COUNTER_CLOCKWISE, "History", Route::Recent, count(&app.saved.recent), is_history),
+        (icon::CHART_BAR, "Stats", Route::Stats, if app.saved.stats_total_plays > 0 { app.saved.stats_total_plays.to_string() } else { String::new() }, *app.route() == Route::Stats),
+        (icon::GEAR_SIX, "Settings", Route::Settings(SettingsTab::General), String::new(), is_settings),
+    ];
+
+    for (symbol, text, route, trailing, active) in links {
+        if nav_item(ui, symbol, text, active, &trailing, app.saved.selection_glow, pal_color).clicked() {
+            out.push(Action::Go(route));
+        }
+    }
+
+    ui.add_space(14.0);
+    let (sep_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+    ui.painter().hline(sep_row.x_range().shrink(14.0), sep_row.center().y, Stroke::new(1.0_f32, veil(0.08)));
+    ui.add_space(12.0);
+
+    // + New Playlist Button (Image 1)
+    let (pl_slot, pl_resp) = ui.allocate_exact_size(vec2(ui.available_width() - 24.0, 36.0), Sense::click());
+    let pl_rect = pl_slot.translate(vec2(12.0, 0.0));
+    let pl_hov = hover_of(ui, &pl_resp);
+    ui.painter().rect_filled(pl_rect, 8.0, veil(if is_light { 0.08 + 0.04 * pl_hov } else { 0.05 + 0.04 * pl_hov }));
+    ui.painter().rect_stroke(pl_rect, 8.0, Stroke::new(1.0_f32, veil(0.10 + 0.08 * pl_hov)), StrokeKind::Inside);
+    ui.painter().text(pos2(pl_rect.left() + 20.0, pl_rect.center().y), Align2::CENTER_CENTER, icon::PLUS, solid(14.0), pal_color);
+    label(ui, pos2(pl_rect.left() + 38.0, pl_rect.center().y), Align2::LEFT_CENTER, "New Playlist", medium(13.0), t_color, pl_rect.width() - 50.0);
+    if pl_resp.clicked() {
+        out.push(Action::PromptCreatePlaylist);
+    }
+    ui.add_space(8.0);
+
+    let (header_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    label(ui, pos2(header_row.left() + 26.0, header_row.center().y), Align2::LEFT_CENTER, "PLAYLISTS", bold(11.0), FAINT, 120.0);
+
+    if app.creating_playlist {
+        ui.add_space(4.0);
+        let mut create_name = None;
+        let mut cancel = false;
+        Frame::new()
+            .inner_margin(Margin::symmetric(14, 6))
+            .fill(RAISED)
+            .corner_radius(6.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let re = ui.add(
+                        egui::TextEdit::singleline(&mut app.new_playlist_name)
+                            .hint_text("Playlist name...")
+                            .desired_width(120.0),
+                    );
+                    if re.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        create_name = Some(app.new_playlist_name.trim().to_string());
+                    }
+                    if ui.button(RichText::new("✓").color(pal_color)).clicked() {
+                        create_name = Some(app.new_playlist_name.trim().to_string());
+                    }
+                    if ui.button(RichText::new("✕").color(MUTED)).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if let Some(name) = create_name {
+            if !name.is_empty() {
+                out.push(Action::CreatePlaylist(name));
+            } else {
+                out.push(Action::CancelCreatePlaylist);
+            }
+        } else if cancel {
+            out.push(Action::CancelCreatePlaylist);
+        }
+        ui.add_space(4.0);
+    }
+
+    let bottom_limit = area.bottom();
+    let dl_box_h = 46.0;
+    let dl_lift = if app.download_active.is_some() { dl_box_h + 8.0 } else { 0.0 };
+    if let Some(active) = &app.download_active {
+        let dl_rect = Rect::from_min_size(
+            pos2(area.left() + 10.0, bottom_limit - dl_box_h - 4.0),
+            vec2(area.width() - 20.0, dl_box_h),
+        );
+        let pal_color = app.saved.theme_palette.color();
+        ui.painter().rect_filled(dl_rect, 8.0, veil(0.06));
+        ui.painter().rect_stroke(dl_rect, 8.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35)), StrokeKind::Inside);
+
+        let icon_pos = pos2(dl_rect.left() + 18.0, dl_rect.top() + 16.0);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        ui.painter().text(icon_pos, Align2::CENTER_CENTER, icon::ARROW_DOWN, solid(14.0), pal_color);
+
+        let pct_str = format!("{:.0}%", active.percent * 100.0);
+        label(ui, pos2(dl_rect.left() + 34.0, dl_rect.top() + 16.0), Align2::LEFT_CENTER, &active.title, medium(12.0), TEXT, dl_rect.width() - 86.0);
+        label(ui, pos2(dl_rect.right() - 10.0, dl_rect.top() + 16.0), Align2::RIGHT_CENTER, &pct_str, sans(11.5), pal_color, 45.0);
+
+        let p_track = Rect::from_min_size(pos2(dl_rect.left() + 12.0, dl_rect.bottom() - 10.0), vec2(dl_rect.width() - 24.0, 3.5));
+        ui.painter().rect_filled(p_track, 1.75, veil(0.12));
+        let fill_w = p_track.width() * active.percent.clamp(0.0, 1.0);
+        if fill_w > 0.0 {
+            ui.painter().rect_filled(Rect::from_min_size(p_track.min, vec2(fill_w, 3.5)), 1.75, pal_color);
+            let knob_x = p_track.left() + fill_w;
+            ui.painter().circle_filled(pos2(knob_x, p_track.center().y), 3.5, pal_color);
+            ui.painter().circle_filled(pos2(knob_x, p_track.center().y), 1.5, Color32::WHITE);
+        }
+    }
+
+    let lift = dl_lift + if app.update.is_some() { UPDATE_HEIGHT } else { 0.0 };
+    let offer = Rect::from_min_max(pos2(area.left(), bottom_limit - lift), pos2(area.right(), bottom_limit));
+    update_offer(app, ui, offer, out);
+
+    let height = (offer.top() - ui.cursor().top()).max(0.0);
+    egui::ScrollArea::vertical().max_height(height).auto_shrink(false).show(ui, |ui| {
+        // Render custom playlists first
+        for pl in &app.saved.playlists {
+            let (slot, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+            let rect = slot.shrink2(vec2(12.0, 1.0));
+            let active = matches!(app.route(), Route::CustomPlaylist(id) if id == &pl.id);
+            let hover = hover_of(ui, &response);
+            ui.painter()
+                .rect_filled(rect, ROW_RADIUS, veil(if active { 0.08 } else { 0.05 * hover }));
+            if active && app.saved.selection_glow {
+                ui.painter().rect_stroke(rect.expand(1.0), ROW_RADIUS + 1.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35)), StrokeKind::Outside);
+                ui.painter().rect_stroke(rect, ROW_RADIUS, Stroke::new(1.4_f32, pal_color.lerp_to_gamma(Color32::WHITE, 0.40)), StrokeKind::Inside);
+            }
+            let icon_rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
+            ui.painter().rect_filled(icon_rect, 6.0, pal_color.gamma_multiply(0.14));
+            ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icon::PLAYLIST, glyph(20.0), pal_color);
+            let (left, width) = (icon_rect.right() + 12.0, rect.right() - icon_rect.right() - 22.0);
+            label(
+                ui,
+                pos2(left, rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                &pl.name,
+                medium(13.5),
+                TEXT,
+                width,
+            );
+            let song_count_str = if pl.songs.len() == 1 { "1 song".to_string() } else { format!("{} songs", pl.songs.len()) };
+            label(
+                ui,
+                pos2(left, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                &song_count_str,
+                sans(12.5),
+                MUTED,
+                width,
+            );
+            describe(&response, &pl.name);
+            if response.clicked() {
+                out.push(Action::Go(Route::CustomPlaylist(pl.id.clone())));
+            }
+        }
+
+        // Pinned and library items
+        let pinned = &app.saved.pinned;
+        let own = app
+            .library
+            .iter()
+            .filter(|item| !pinned.iter().any(|saved| saved.browse_id == item.browse_id));
+        let entries: Vec<&Item> = pinned.iter().chain(own).collect();
+        for item in entries {
+            let (slot, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+            let rect = slot.shrink2(vec2(12.0, 1.0));
+            let active = matches!(app.route(), Route::Browse(id) if *id == item.browse_id);
+            let hover = hover_of(ui, &response);
+            ui.painter()
+                .rect_filled(rect, ROW_RADIUS, veil(if active { 0.08 } else { 0.05 * hover }));
+            if active && app.saved.selection_glow {
+                ui.painter().rect_stroke(rect.expand(1.0), ROW_RADIUS + 1.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35)), StrokeKind::Outside);
+                ui.painter().rect_stroke(rect, ROW_RADIUS, Stroke::new(1.4_f32, pal_color.lerp_to_gamma(Color32::WHITE, 0.40)), StrokeKind::Inside);
+            }
+            let art = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
+            artwork(ui, &app.art, &item.thumb, art, if item.is_artist { 20.0 } else { 5.0 });
+            let (left, width) = (art.right() + 12.0, rect.right() - art.right() - 22.0);
+            let kind = if item.is_artist { "Artist" } else { item.subtitle.as_str() };
+            label(
+                ui,
+                pos2(left, rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                &item.title,
+                medium(13.5),
+                TEXT,
+                width,
+            );
+            label(
+                ui,
+                pos2(left, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                kind,
+                sans(12.5),
+                MUTED,
+                width,
+            );
+            describe(&response, &item.title);
+            if response.clicked() {
+                out.push(Action::Go(Route::Browse(item.browse_id.clone())));
+            }
+        }
+        ui.add_space(12.0);
+    });
+}
+
+fn update_offer(app: &App, ui: &Ui, slot: Rect, out: &mut Vec<Action>) {
+    let Some(version) = &app.update else { return };
+    let pal_color = app.saved.theme_palette.color();
+    let row = slot.shrink2(vec2(12.0, 4.0));
+    let response = ui.interact(row, Id::new("update-offer"), Sense::click());
+    let hover = hover_of(ui, &response);
+    ui.painter()
+        .rect_filled(row, ROW_RADIUS, pal_color.gamma_multiply(0.14 + 0.08 * hover));
+    let mark = pos2(row.left() + 24.0, row.center().y);
+    if app.updating {
+        egui::Spinner::new()
+            .color(pal_color)
+            .paint_at(ui, Rect::from_center_size(mark, Vec2::splat(16.0)));
+    } else {
+        ui.painter()
+            .text(mark, Align2::CENTER_CENTER, icon::ARROW_CIRCLE_UP, solid(19.0), pal_color);
+    }
+    let text = if app.updating {
+        if let Some(prog) = &app.update_progress {
+            format!("Updating... {:.0}%", prog.percent * 100.0)
+        } else {
+            "Updating...".to_owned()
+        }
+    } else {
+        format!("Update to {version}")
+    };
+    label(
+        ui,
+        pos2(row.left() + 48.0, row.center().y),
+        Align2::LEFT_CENTER,
+        &text,
+        medium(13.5),
+        TEXT,
+        row.width() - 60.0,
+    );
+    describe(&response, &text);
+    if app.updating {
+        let pct = app.update_progress.as_ref().map(|p| p.percent).unwrap_or(0.01).clamp(0.0, 1.0);
+        let track_rect = Rect::from_min_max(
+            pos2(row.left(), row.bottom() - 3.0),
+            pos2(row.right(), row.bottom()),
+        );
+        ui.painter().rect_filled(track_rect, 1.5, veil(0.15));
+        let fill_rect = Rect::from_min_max(
+            pos2(row.left(), row.bottom() - 3.0),
+            pos2(row.left() + row.width() * pct, row.bottom()),
+        );
+        ui.painter().rect_filled(fill_rect, 1.5, pal_color);
+    }
+    if response.clicked() {
+        out.push(Action::OpenUpdateDialog);
+    }
+}
+
+fn sign_in_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    let Some(sign_in) = &mut app.sign_in else { return };
+    let frame = Frame::new()
+        .fill(rgb(0x15161A))
+        .stroke(Stroke::new(1.0_f32, veil(0.08)))
+        .corner_radius(18)
+        .inner_margin(Margin::same(30));
+    let modal = egui::Modal::new(Id::new("sign-in-dialog"))
+        .frame(frame)
+        .backdrop_color(shade(0.6))
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            let width = ui.available_width();
+            let (head, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
+            ui.painter()
+                .text(head.left_center(), Align2::LEFT_CENTER, "Sign in", display(38.0), TEXT);
+            let slot = Rect::from_center_size(pos2(head.right() - 16.0, head.center().y), Vec2::splat(34.0));
+            let closed = icon_button(ui, slot, Id::new("sign-in-close"), icon::X, glyph(16.0), MUTED, "Close").clicked();
+            ui.add_space(8.0);
+            paragraph(ui, "Your own home feed and playlists from YouTube Music.", sans(14.0), MUTED, 2);
+            ui.add_space(24.0);
+
+            let (row, _) = ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
+            if pill(ui, row.min, Id::new("sign-in-browser"), icon::GLOBE, "Continue in browser", true).clicked() && !sign_in.busy {
+                out.push(Action::BrowserSignIn);
+            }
+            ui.add_space(12.0);
+            paragraph(
+                ui,
+                "Opens a separate Edge or Chrome window. Sign in to Google there and it closes by itself.",
+                sans(13.0),
+                MUTED,
+                3,
+            );
+            ui.add_space(22.0);
+
+            eyebrow(ui, "Or paste your cookie", 0.0);
+            let steps = [
+                "1.  Open music.youtube.com in your browser and sign in.",
+                "2.  Press F12, open Network and click a request to music.youtube.com.",
+                "3.  Copy the whole cookie value under Request Headers and paste it here.",
+            ];
+            for step in steps {
+                paragraph(ui, step, sans(13.0), MUTED, 2);
+                ui.add_space(5.0);
+            }
+            ui.add_space(7.0);
+            let background = ui.painter().add(Shape::Noop);
+            let field = egui::ScrollArea::vertical().max_height(74.0).auto_shrink(false).show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut sign_in.cookie)
+                    .frame(false)
+                    .margin(Margin::same(10))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .font(FontId::monospace(11.5))
+                    .text_color(TEXT)
+                    .hint_text(RichText::new("SID=...; SAPISID=...; LOGIN_INFO=...").color(FAINT));
+                ui.add(edit);
+            });
+            ui.painter().set(
+                background,
+                RectShape::new(field.inner_rect, 10.0, veil(0.06), Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside),
+            );
+            ui.add_space(14.0);
+            let (row, _) = ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
+            if pill(
+                ui,
+                row.min,
+                Id::new("sign-in-cookie"),
+                icon::CLIPBOARD_TEXT,
+                "Use this cookie",
+                false,
+            )
+            .clicked()
+                && !sign_in.busy
+            {
+                out.push(Action::CookieSignIn);
+            }
+
+            if !sign_in.status.is_empty() {
+                ui.add_space(18.0);
+                let indent = if sign_in.busy { 26.0 } else { 0.0 };
+                let status = fit(ui, &sign_in.status, medium(13.0), TEXT, width - indent, 3);
+                let (row, _) = ui.allocate_exact_size(vec2(width, status.size().y.max(18.0)), Sense::hover());
+                if sign_in.busy {
+                    let pal_color = app.saved.theme_palette.color();
+                    egui::Spinner::new()
+                        .color(pal_color)
+                        .paint_at(ui, Rect::from_min_size(row.min + vec2(0.0, 1.0), Vec2::splat(16.0)));
+                }
+                ui.painter().galley(row.min + vec2(indent, 0.0), status, TEXT);
+            }
+            ui.add_space(20.0);
+            paragraph(ui, crate::auth::SESSION_KEPT, sans(12.0), FAINT, 2);
+            closed
+        });
+    if modal.inner || modal.should_close() {
+        out.push(Action::CloseSignIn);
+    }
+}
+
+fn update_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    if !app.update_dialog_open {
+        return;
+    }
+    let Some(version) = &app.update else {
+        return;
+    };
+    let version_str = version.clone();
+    let pal_color = app.saved.theme_palette.color();
+
+    let frame = Frame::new()
+        .fill(Color32::from_rgb(18, 20, 28))
+        .stroke(Stroke::new(1.5_f32, pal_color.gamma_multiply(0.40)))
+        .corner_radius(18)
+        .inner_margin(Margin::same(26));
+
+    let modal = egui::Modal::new(Id::new("update-available-modal"))
+        .frame(frame)
+        .backdrop_color(shade(0.65))
+        .show(ctx, |ui| {
+            ui.set_width(450.0);
+            let width = ui.available_width();
+
+            // Header Row: Icon + Title + Close Button
+            let (head, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+            let icon_center = pos2(head.left() + 18.0, head.center().y);
+            ui.painter().circle_filled(icon_center, 18.0, pal_color.gamma_multiply(0.20));
+            ui.painter().text(icon_center, Align2::CENTER_CENTER, icon::SPARKLE, solid(20.0), pal_color);
+            label(ui, pos2(head.left() + 46.0, head.center().y), Align2::LEFT_CENTER, "Software Update Ready", display(24.0), TEXT, width - 85.0);
+
+            let close_slot = Rect::from_center_size(pos2(head.right() - 14.0, head.center().y), Vec2::splat(28.0));
+            let closed = icon_button(ui, close_slot, Id::new("update-close-btn"), icon::X, glyph(16.0), MUTED, "Close").clicked() && !app.updating;
+
+            ui.add_space(8.0);
+            paragraph(ui, "A new update for AURI is available directly from GitHub Releases.", sans(13.0), MUTED, 2);
+            ui.add_space(14.0);
+
+            // Version Badges Comparison Row
+            let (v_row, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+            let cur_pill = Rect::from_min_size(pos2(v_row.left(), v_row.top()), vec2(140.0, 30.0));
+            ui.painter().rect_filled(cur_pill, 15.0, veil(0.08));
+            ui.painter().rect_stroke(cur_pill, 15.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+            let cur_lbl = format!("Current: v{}", crate::VERSION);
+            ui.painter().text(cur_pill.center(), Align2::CENTER_CENTER, &cur_lbl, medium(12.0), MUTED);
+
+            let arrow_center = pos2(cur_pill.right() + 18.0, v_row.center().y);
+            ui.painter().text(arrow_center, Align2::CENTER_CENTER, icon::ARROW_RIGHT, solid(16.0), pal_color);
+
+            let new_pill = Rect::from_min_size(pos2(arrow_center.x + 18.0, v_row.top()), vec2(140.0, 30.0));
+            ui.painter().rect_filled(new_pill, 15.0, pal_color.gamma_multiply(0.20));
+            ui.painter().rect_stroke(new_pill, 15.0, Stroke::new(1.5_f32, pal_color), StrokeKind::Inside);
+            let new_lbl = format!("Latest: v{}", version_str);
+            ui.painter().text(new_pill.center(), Align2::CENTER_CENTER, &new_lbl, bold(12.5), Color32::WHITE);
+
+            ui.add_space(16.0);
+
+            // Highlights card
+            let card_frame = Frame::new()
+                .fill(veil(0.04))
+                .stroke(Stroke::new(1.0_f32, veil(0.08)))
+                .corner_radius(10)
+                .inner_margin(Margin::same(14));
+            card_frame.show(ui, |ui| {
+                ui.label(RichText::new("What's New in This Version:").strong().size(12.5).color(TEXT));
+                ui.add_space(4.0);
+                if !app.update_notes.is_empty() {
+                    for note in app.update_notes.iter().take(6) {
+                        let clean_note = note.replace("**", "");
+                        ui.label(RichText::new(format!("• {clean_note}")).size(11.5).color(TEXT));
+                    }
+                } else {
+                    ui.label(RichText::new("• Live Diagnostics & Logs Viewer (Ctrl+Shift+L / top-right icon)").size(11.5).color(TEXT));
+                    ui.label(RichText::new("• 1-Click Diagnostic Report copying for instant playback troubleshooting").size(11.5).color(TEXT));
+                    ui.label(RichText::new("• Audio device discovery & loss auto-detection").size(11.5).color(TEXT));
+                    ui.label(RichText::new("• Seamless Live Audio Streaming & chunk recovery").size(11.5).color(TEXT));
+                    ui.label(RichText::new("• Discord Rich Presence status & 1-click Listen Together").size(11.5).color(TEXT));
+                }
+            });
+
+            ui.add_space(20.0);
+
+            // Bottom Actions / Status
+            if app.updating {
+                let (prog_row, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
+                let prog = app.update_progress.as_ref();
+                let pct = prog.map(|p| p.percent).unwrap_or(0.01).clamp(0.0, 1.0);
+                let stage = prog.map(|p| p.stage.as_str()).unwrap_or("Downloading update...");
+                let speed_str = prog.map(|p| p.speed_string()).unwrap_or_default();
+                let size_str = prog.map(|p| p.size_string()).unwrap_or_default();
+
+                // Top label row (Stage on left, Speed & Size on right)
+                let top_y = prog_row.top() + 6.0;
+                let spin_center = pos2(prog_row.left() + 10.0, top_y + 6.0);
+                egui::Spinner::new().color(pal_color).paint_at(ui, Rect::from_center_size(spin_center, Vec2::splat(14.0)));
+
+                label(ui, pos2(prog_row.left() + 24.0, top_y + 6.0), Align2::LEFT_CENTER, stage, medium(12.5), TEXT, width * 0.55);
+
+                let meta_text = match (!speed_str.is_empty(), !size_str.is_empty()) {
+                    (true, true) => format!("{size_str}  •  {speed_str}"),
+                    (false, true) => size_str,
+                    (true, false) => speed_str,
+                    (false, false) => String::new(),
+                };
+                if !meta_text.is_empty() {
+                    ui.painter().text(pos2(prog_row.right(), top_y + 6.0), Align2::RIGHT_CENTER, &meta_text, medium(12.0), MUTED);
+                }
+
+                // Progress Bar Track & Fill
+                let bar_y = prog_row.top() + 24.0;
+                let bar_height = 8.0;
+                let bar_rect = Rect::from_min_size(pos2(prog_row.left(), bar_y), vec2(width, bar_height));
+                ui.painter().rect_filled(bar_rect, 4.0, veil(0.12));
+
+                let fill_width = (width * pct).max(6.0);
+                let fill_rect = Rect::from_min_size(pos2(prog_row.left(), bar_y), vec2(fill_width, bar_height));
+                ui.painter().rect_filled(fill_rect, 4.0, pal_color);
+
+                // Subtle reflective highlight inside the filled bar
+                let hl_rect = Rect::from_min_size(pos2(prog_row.left() + 1.0, bar_y + 1.0), vec2((fill_width - 2.0).max(1.0), 2.0));
+                ui.painter().rect_filled(hl_rect, 1.0, Color32::WHITE.gamma_multiply(0.25));
+
+                // Bottom row: Reassurance note and percentage
+                let bot_y = prog_row.top() + 42.0;
+                label(ui, pos2(prog_row.left(), bot_y), Align2::LEFT_CENTER, "Please keep AURI open while the update completes", sans(11.5), MUTED, width - 80.0);
+                ui.painter().text(pos2(prog_row.right(), bot_y), Align2::RIGHT_CENTER, format!("{:.0}%", pct * 100.0), bold(13.0), pal_color);
+            } else {
+                let (act_row, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+
+                // Later button
+                let later_rect = Rect::from_min_size(pos2(act_row.left(), act_row.top()), vec2(90.0, 36.0));
+                let later_resp = ui.interact(later_rect, Id::new("update-later-btn"), Sense::click());
+                let l_hov = hover_of(ui, &later_resp);
+                ui.painter().rect_filled(later_rect, 8.0, veil(0.06 + 0.05 * l_hov));
+                ui.painter().rect_stroke(later_rect, 8.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+                ui.painter().text(later_rect.center(), Align2::CENTER_CENTER, "Later", medium(12.5), MUTED);
+                if later_resp.clicked() {
+                    out.push(Action::CloseUpdateDialog);
+                }
+
+                // Release notes button
+                let rel_rect = Rect::from_min_size(pos2(later_rect.right() + 8.0, act_row.top()), vec2(130.0, 36.0));
+                let rel_resp = ui.interact(rel_rect, Id::new("update-relnotes-btn"), Sense::click());
+                let r_hov = hover_of(ui, &rel_resp);
+                ui.painter().rect_filled(rel_rect, 8.0, veil(0.06 + 0.05 * r_hov));
+                ui.painter().rect_stroke(rel_rect, 8.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+                ui.painter().text(rel_rect.center(), Align2::CENTER_CENTER, "Release Notes ↗", medium(12.5), TEXT);
+                describe(&rel_resp, "Open full release notes and changelog on GitHub");
+                if rel_resp.clicked() {
+                    out.push(Action::OpenRelease);
+                }
+
+                // Update Now button (prominent)
+                let upd_rect = Rect::from_min_size(pos2(act_row.right() - 140.0, act_row.top()), vec2(140.0, 36.0));
+                let upd_resp = ui.interact(upd_rect, Id::new("update-install-btn"), Sense::click());
+                let u_hov = hover_of(ui, &upd_resp);
+                ui.painter().rect_filled(upd_rect, 8.0, pal_color.gamma_multiply(0.85 + 0.15 * u_hov));
+                ui.painter().text(upd_rect.center(), Align2::CENTER_CENTER, "Update Now", bold(13.0), Color32::WHITE);
+                if upd_resp.clicked() {
+                    out.push(Action::GetUpdate);
+                }
+            }
+            closed
+        });
+
+    if (modal.inner || modal.should_close()) && !app.updating {
+        out.push(Action::CloseUpdateDialog);
+    }
+}
+
+fn sync_invite_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    let Some(room) = app.pending_sync_join.clone() else {
+        return;
+    };
+    let pal_color = app.saved.theme_palette.color();
+    let frame = Frame::new()
+        .fill(Color32::from_rgb(20, 22, 28))
+        .stroke(Stroke::new(1.0_f32, veil(0.18)))
+        .corner_radius(16.0)
+        .shadow(Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: shade(0.75),
+        })
+        .inner_margin(Margin::same(24));
+
+    let modal = egui::Modal::new(Id::new("sync-invite-modal"))
+        .frame(frame)
+        .backdrop_color(shade(0.70))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            let width = ui.available_width();
+
+            // Icon + Title
+            ui.vertical_centered(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+                ui.painter().circle_filled(icon_rect.center(), 26.0, pal_color.gamma_multiply(0.20));
+                ui.painter().circle_stroke(icon_rect.center(), 26.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.5)));
+                ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icon::USERS, solid(24.0), pal_color);
+
+                ui.add_space(10.0);
+                ui.painter().text(pos2(icon_rect.center().x, ui.cursor().top() + 8.0), Align2::CENTER_CENTER, "Listen Together Invite", bold(17.5), TEXT);
+                ui.add_space(20.0);
+
+                paragraph(ui, "A friend has invited you to listen along with them in real-time.", sans(12.5), MUTED, 2);
+            });
+
+            ui.add_space(14.0);
+
+            // Room Code Card
+            let (chip, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
+            ui.painter().rect_filled(chip, 10.0, pal_color.gamma_multiply(0.12));
+            ui.painter().rect_stroke(chip, 10.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.40)), StrokeKind::Inside);
+            ui.painter().text(pos2(chip.center().x, chip.top() + 14.0), Align2::CENTER_CENTER, "ROOM CODE", bold(9.0), pal_color);
+            ui.painter().text(pos2(chip.center().x, chip.bottom() - 14.0), Align2::CENTER_CENTER, &room, bold(15.0), TEXT);
+
+            if app.sync_mode != crate::sync::SyncMode::Disconnected {
+                ui.add_space(8.0);
+                paragraph(ui, "⚠️ Note: Joining will leave your current session.", sans(11.0), Color32::from_rgb(251, 191, 36), 2);
+            }
+
+            ui.add_space(18.0);
+
+            // Action Buttons Row: [Decline]  [Join Session]
+            ui.horizontal(|ui| {
+                let btn_w = (width - 12.0) / 2.0;
+
+                // Decline Button
+                let (dec_rect, dec_resp) = ui.allocate_exact_size(vec2(btn_w, 36.0), Sense::click());
+                let dhov = hover_of(ui, &dec_resp);
+                ui.painter().rect_filled(dec_rect, 10.0, veil(0.06 + 0.06 * dhov));
+                ui.painter().rect_stroke(dec_rect, 10.0, Stroke::new(1.0_f32, veil(0.14)), StrokeKind::Inside);
+                ui.painter().text(dec_rect.center(), Align2::CENTER_CENTER, "Decline", bold(12.5), if dhov > 0.1 { TEXT } else { MUTED });
+                if dec_resp.clicked() {
+                    out.push(Action::DismissSyncPrompt);
+                }
+
+                // Join Button
+                let (join_rect, join_resp) = ui.allocate_exact_size(vec2(btn_w, 36.0), Sense::click());
+                let jhov = hover_of(ui, &join_resp);
+                ui.painter().rect_filled(join_rect, 10.0, pal_color.gamma_multiply(0.85 + 0.15 * jhov));
+                ui.painter().text(join_rect.center(), Align2::CENTER_CENTER, "Join Session", bold(12.5), Color32::WHITE);
+                if join_resp.clicked() {
+                    out.push(Action::StartSyncJoin(room.clone()));
+                    out.push(Action::DismissSyncPrompt);
+                }
+            });
+        });
+
+    if modal.should_close() {
+        out.push(Action::DismissSyncPrompt);
+    }
+}
+
+fn diagnostics_modal(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    if !app.diagnostics_open {
+        return;
+    }
+    let pal_color = app.saved.theme_palette.color();
+
+    let frame = Frame::new()
+        .fill(Color32::from_rgb(14, 16, 22))
+        .stroke(Stroke::new(1.5_f32, pal_color.gamma_multiply(0.40)))
+        .corner_radius(16.0)
+        .shadow(Shadow {
+            offset: [0, 16],
+            blur: 40,
+            spread: 0,
+            color: shade(0.85),
+        })
+        .inner_margin(Margin::same(20));
+
+    let modal = egui::Modal::new(Id::new("auri-diagnostics-modal"))
+        .frame(frame)
+        .backdrop_color(shade(0.70))
+        .show(ctx, |ui| {
+            ui.set_width(740.0);
+            let width = ui.available_width();
+
+            // Header Row: Terminal Icon + Title + Close Button
+            let (head, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+            let icon_center = pos2(head.left() + 16.0, head.center().y);
+            ui.painter().circle_filled(icon_center, 16.0, pal_color.gamma_multiply(0.20));
+            ui.painter().text(icon_center, Align2::CENTER_CENTER, icon::TERMINAL_WINDOW, solid(18.0), pal_color);
+            label(
+                ui,
+                pos2(head.left() + 42.0, head.center().y),
+                Align2::LEFT_CENTER,
+                "AURI Diagnostics & Live Logs",
+                display(20.0),
+                TEXT,
+                width - 150.0,
+            );
+
+            // Version badge
+            let v_badge = Rect::from_center_size(pos2(head.right() - 65.0, head.center().y), vec2(60.0, 22.0));
+            ui.painter().rect_filled(v_badge, 11.0, veil(0.08));
+            ui.painter().text(v_badge.center(), Align2::CENTER_CENTER, format!("v{}", crate::VERSION), medium(11.0), MUTED);
+
+            // Close button
+            let close_slot = Rect::from_center_size(pos2(head.right() - 14.0, head.center().y), Vec2::splat(26.0));
+            if icon_button(ui, close_slot, Id::new("diag-close-btn"), icon::X, glyph(16.0), MUTED, "Close (Esc)").clicked() {
+                out.push(Action::CloseDiagnostics);
+            }
+
+            ui.add_space(8.0);
+            paragraph(
+                ui,
+                "Live subsystem logs, decoder diagnostics, and streaming status. Use the buttons below to copy the report or inspect playback issues.",
+                sans(12.0),
+                MUTED,
+                2,
+            );
+            ui.add_space(10.0);
+
+            // System Quick Status Card
+            let audio_dev = app.player.device_name();
+            let has_audio = audio_dev.is_some();
+            let is_loading = app.player.loading();
+            let is_playing = app.playing();
+            let cur_track = app.now_playing();
+            let cur_err = app.player.current_error();
+
+            let card_frame = Frame::new()
+                .fill(Color32::from_rgb(20, 23, 31))
+                .stroke(Stroke::new(1.0_f32, veil(0.12)))
+                .corner_radius(10.0)
+                .inner_margin(Margin::symmetric(14, 10));
+
+            card_frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Audio Device Status Pill
+                    let dev_text = if let Some(dev) = &audio_dev {
+                        format!("🔊 Audio: {dev}")
+                    } else {
+                        "⚠️ Audio: NO OUTPUT DEVICE BOUND".to_string()
+                    };
+                    let dev_color = if has_audio { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(239, 68, 68) };
+                    ui.label(RichText::new(dev_text).size(11.5).color(dev_color).strong());
+
+                    ui.separator();
+
+                    // Playback status
+                    let state_str = if is_loading {
+                        "⏳ Loading stream..."
+                    } else if is_playing {
+                        "▶ Playing"
+                    } else {
+                        "⏸ Paused / Idle"
+                    };
+                    let state_color = if is_loading { Color32::from_rgb(245, 158, 11) } else if is_playing { pal_color } else { MUTED };
+                    ui.label(RichText::new(state_str).size(11.5).color(state_color));
+
+                    ui.separator();
+
+                    // Track info
+                    let trk_str = if let Some(t) = cur_track {
+                        format!("🎵 {} ({})", t.title, t.video_id)
+                    } else {
+                        "🎵 No active track".to_string()
+                    };
+                    ui.add(egui::Label::new(RichText::new(trk_str).size(11.5).color(TEXT)).truncate());
+                });
+
+                if let Some(err) = &cur_err {
+                    ui.add_space(4.0);
+                    let err_copy = err.clone();
+                    let resp = ui.add(egui::Label::new(RichText::new(format!("⚠️ Error: {err}")).size(11.5).color(Color32::from_rgb(239, 68, 68)).strong()).selectable(true));
+                    resp.context_menu(|ui| {
+                        if ui.button("📋 Copy error message").clicked() {
+                            ui.ctx().copy_text(err_copy);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // Action Bar: Copy, Open Folder, Clear, Auto-scroll & Filter Tabs
+            let raw_entries = crate::logger::entries();
+            let total_count = raw_entries.len();
+            let err_count = raw_entries.iter().filter(|e| e.level == crate::logger::LogLevel::Error || e.level == crate::logger::LogLevel::Warn).count();
+            let stream_count = raw_entries.iter().filter(|e| e.level == crate::logger::LogLevel::Stream).count();
+            let audio_count = raw_entries.iter().filter(|e| e.level == crate::logger::LogLevel::Audio).count();
+
+            ui.horizontal(|ui| {
+                // Copy Logs Button
+                if ui.button(RichText::new("📋 Copy Logs").size(12.0).strong().color(Color32::WHITE)).clicked() {
+                    out.push(Action::CopyLogs);
+                }
+
+                // Open Folder Button
+                if ui.button(RichText::new("📂 Open Log Folder").size(12.0).color(TEXT)).clicked() {
+                    out.push(Action::OpenLogFolder);
+                }
+
+                // Clear Logs Button (2-step confirm)
+                let diag_clr_id = Id::new("diag-clear-confirm");
+                let diag_armed = is_confirm_armed(ui, diag_clr_id);
+                let diag_btn = if diag_armed {
+                    egui::Button::new(RichText::new("Confirm?").size(12.0).strong().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(239, 68, 68))
+                } else {
+                    egui::Button::new(RichText::new("Clear").size(12.0).color(MUTED))
+                };
+                let diag_resp = ui.add(diag_btn);
+                if confirm_step_clicked(ui, diag_clr_id, &diag_resp, diag_armed) {
+                    out.push(Action::ClearLogs);
+                }
+
+                ui.separator();
+
+                // Filter Buttons: All, Errors, Stream, Audio
+                let mut filter_btn = |id_idx: usize, label_text: &str, count: usize| {
+                    let active = app.diagnostics_filter == id_idx;
+                    let text = format!("{label_text} ({count})");
+                    let rt = if active {
+                        RichText::new(text).size(11.5).strong().color(pal_color)
+                    } else {
+                        RichText::new(text).size(11.5).color(MUTED)
+                    };
+                    if ui.selectable_label(active, rt).clicked() {
+                        app.diagnostics_filter = id_idx;
+                    }
+                };
+
+                filter_btn(0, "All", total_count);
+                filter_btn(1, "Errors", err_count);
+                filter_btn(2, "Stream", stream_count);
+                filter_btn(3, "Audio", audio_count);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut app.diagnostics_auto_scroll, "Auto-scroll");
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Log Console Area
+            let filtered_entries: Vec<&crate::logger::LogEntry> = raw_entries
+                .iter()
+                .filter(|e| match app.diagnostics_filter {
+                    1 => e.level == crate::logger::LogLevel::Error || e.level == crate::logger::LogLevel::Warn,
+                    2 => e.level == crate::logger::LogLevel::Stream,
+                    3 => e.level == crate::logger::LogLevel::Audio,
+                    _ => true,
+                })
+                .collect();
+
+            let console_frame = Frame::new()
+                .fill(Color32::from_rgb(10, 11, 16))
+                .stroke(Stroke::new(1.0_f32, veil(0.15)))
+                .corner_radius(8.0)
+                .inner_margin(Margin::same(10));
+
+            console_frame.show(ui, |ui| {
+                ui.set_height(280.0);
+                if filtered_entries.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(110.0);
+                        ui.label(RichText::new("No log records in this category yet.").size(13.0).color(MUTED));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Play a song or perform actions to see live streaming logs.").size(11.5).color(FAINT));
+                    });
+                } else {
+                    let mut scroll = egui::ScrollArea::vertical().max_height(280.0);
+                    if app.diagnostics_auto_scroll {
+                        scroll = scroll.stick_to_bottom(true);
+                    }
+                    scroll.show(ui, |ui| {
+                        ui.style_mut().interaction.selectable_labels = true;
+                        ui.set_width(ui.available_width());
+                        for entry in &filtered_entries {
+                            let (badge_color, badge_text) = match entry.level {
+                                crate::logger::LogLevel::Error => (Color32::from_rgb(239, 68, 68), "[ERROR] "),
+                                crate::logger::LogLevel::Warn => (Color32::from_rgb(245, 158, 11), "[WARN]  "),
+                                crate::logger::LogLevel::Stream => (Color32::from_rgb(56, 189, 248), "[STREAM]"),
+                                crate::logger::LogLevel::Audio => (Color32::from_rgb(16, 185, 129), "[AUDIO] "),
+                                crate::logger::LogLevel::Info => (Color32::from_rgb(148, 163, 184), "[INFO]  "),
+                            };
+                            let msg_color = match entry.level {
+                                crate::logger::LogLevel::Error => Color32::from_rgb(248, 113, 113),
+                                crate::logger::LogLevel::Warn => Color32::from_rgb(252, 211, 77),
+                                _ => Color32::from_rgb(226, 232, 240),
+                            };
+
+                            let mut job = LayoutJob::default();
+                            // Timestamp
+                            job.append(
+                                &format!("{} ", entry.timestamp),
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::monospace(11.0),
+                                    color: Color32::from_rgb(100, 116, 139),
+                                    ..Default::default()
+                                },
+                            );
+                            // Level badge
+                            job.append(
+                                &format!("{badge_text} "),
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::monospace(11.0),
+                                    color: badge_color,
+                                    ..Default::default()
+                                },
+                            );
+                            // Component
+                            job.append(
+                                &format!("[{}] ", entry.component),
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::monospace(11.0),
+                                    color: Color32::from_rgb(167, 139, 250),
+                                    ..Default::default()
+                                },
+                            );
+                            // Message
+                            job.append(
+                                &entry.message,
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::monospace(11.0),
+                                    color: msg_color,
+                                    ..Default::default()
+                                },
+                            );
+
+                            let resp = ui.add(egui::Label::new(job).selectable(true));
+                            let entry_msg = entry.message.clone();
+                            let full_line = format!(
+                                "{} {badge_text}[{}] {}",
+                                entry.timestamp, entry.component, entry.message
+                            );
+                            resp.context_menu(|ui| {
+                                if ui.button("📋 Copy message").clicked() {
+                                    ui.ctx().copy_text(entry_msg);
+                                    ui.close();
+                                }
+                                if ui.button("📋 Copy full log line").clicked() {
+                                    ui.ctx().copy_text(full_line);
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        });
+
+    if modal.should_close() {
+        out.push(Action::CloseDiagnostics);
+    }
+}
+
+fn underline_tab(ui: &Ui, at: Pos2, id: Id, text: &str, active: bool, accent: Color32, compact: bool) -> Response {
+    let font = if active { bold(if compact { 13.0 } else { 13.5 }) } else { medium(if compact { 13.0 } else { 13.5 }) };
+    let galley = fit(ui, text, font, TEXT, 140.0, 1);
+    let pad_x = if compact { 10.0 } else { 14.0 };
+    let h = if compact { 28.0 } else { 32.0 };
+    let rect = Rect::from_min_size(at, vec2(galley.size().x + pad_x * 2.0, h));
+    let response = ui.interact(rect, id, Sense::click());
+    let hover = hover_of(ui, &response);
+    let ink = if active { Color32::WHITE } else { MUTED.lerp_to_gamma(TEXT, hover) };
+    ui.painter()
+        .galley_with_override_text_color(rect.center() - galley.size() / 2.0 - vec2(0.0, 1.0), galley, ink);
+    if active {
+        let bar_rect = Rect::from_min_max(
+            pos2(rect.left() + pad_x * 0.5, rect.bottom() - 2.0),
+            pos2(rect.right() - pad_x * 0.5, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar_rect, 1.0, accent);
+    } else if hover > 0.05 {
+        let bar_rect = Rect::from_min_max(
+            pos2(rect.left() + pad_x * 0.7, rect.bottom() - 1.5),
+            pos2(rect.right() - pad_x * 0.7, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar_rect, 1.0, veil(0.25 * hover));
+    }
+    describe(&response, text);
+    response
+}
+
+fn queue_panel(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
+    let area = ui.max_rect();
+    let cover = app.now_playing().map(|item| app.saved.covers.of(item));
+    let tint = cover
+        .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
+        .map(|picture| picture.tint);
+    let glow = mood(ui, "queue-glow", tint, PANEL, 0.3);
+
+    match app.saved.queue_backdrop {
+        crate::app::PanelBackdrop::Solid => {}
+        crate::app::PanelBackdrop::Artwork => {
+            // Full-height wash tinted by the playing cover, fading into the panel.
+            wash(ui.painter(), area, tint.unwrap_or(glow), PANEL);
+        }
+        crate::app::PanelBackdrop::Glass => {
+            let haze = Rect::from_min_size(area.min, vec2(area.width(), AMBIENT_HEIGHT.min(area.height())));
+            wash(ui.painter(), haze, glow, PANEL);
+        }
+        crate::app::PanelBackdrop::Translucent => {
+            // Sheer glass: a faint cover tint fading into a lifted plate, so
+            // the canvas behind the panel still shows through.
+            wash(ui.painter(), area, sheer(tint.unwrap_or(glow), 60), sheer(Color32::from_rgb(46, 50, 58), 150));
+        }
+        crate::app::PanelBackdrop::Unified => paint_page_backdrop(ui, app, area),
+    }
+    ui.painter().vline(area.left() + 0.5, area.y_range(), Stroke::new(1.0_f32, veil(0.06)));
+
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        Frame::new().inner_margin(Margin::same(20)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (q_head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            label(ui, pos2(q_head.left(), q_head.center().y), Align2::LEFT_CENTER, "NOW PLAYING", bold(11.0), FAINT, 120.0);
+            if app.saved.queue_retractable {
+                let col_resp = icon_button(
+                    ui,
+                    Rect::from_center_size(pos2(q_head.right() - 8.0, q_head.center().y), vec2(20.0, 20.0)),
+                    Id::new("queue-collapse-btn"),
+                    icon::CARET_RIGHT,
+                    solid(15.0),
+                    MUTED,
+                    "Collapse queue",
+                );
+                if col_resp.clicked() {
+                    out.push(Action::ToggleQueue);
+                }
+            }
+            ui.add_space(4.0);
+
+            let Some(item) = app.now_playing() else {
+                message(
+                    ui,
+                    icon::VINYL_RECORD,
+                    "Nothing playing",
+                    "Pick a song and the queue lines up here.",
+                );
+                return;
+            };
+            let (head, cover) = ui.allocate_exact_size(vec2(ui.available_width(), QUEUE_ART), Sense::click());
+            let art = Rect::from_min_size(head.min, Vec2::splat(QUEUE_ART));
+            artwork(ui, &app.art, app.saved.covers.of(item), art, ART_RADIUS);
+            let lift = hover_of(ui, &cover);
+            ui.painter().rect_filled(art, ART_RADIUS, shade(0.4 * lift));
+            ui.painter().text(
+                art.center(),
+                Align2::CENTER_CENTER,
+                icon::ARROWS_OUT_SIMPLE,
+                glyph(22.0),
+                TEXT.gamma_multiply(lift),
+            );
+            describe(&cover, "Now playing");
+            if cover.clicked() {
+                out.push(Action::Expand(true));
+            }
+            let left = art.right() + 14.0;
+            let title = fit(ui, &item.title, bold(15.5), TEXT, head.right() - left, 2);
+            let top = head.center().y - (title.size().y + 22.0) / 2.0;
+            let below = pos2(left, top + title.size().y + 12.0);
+            ui.painter().galley(pos2(left, top), title, TEXT);
+            byline(ui, out, item, Id::new("queue-artist"), below, sans(13.0), head.right() - left);
+            ui.add_space(26.0);
+            queue_rows(app, ui, true, out);
+        });
+    });
+}
+
+fn lyrics_mini_pill(ui: &Ui, rect: Rect, id: Id, text: &str, active: bool, accent: Color32, hint: &str) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let hov = hover_of(ui, &resp);
+    let fill = if active {
+        accent.gamma_multiply(0.22)
+    } else {
+        Color32::from_white_alpha((12.0 + 18.0 * hov) as u8)
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    if active {
+        ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.5)), StrokeKind::Inside);
+    }
+    let ink = if active { accent } else { MUTED.lerp_to_gamma(Color32::WHITE, hov) };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, medium(11.0), ink);
+    describe(&resp, hint);
+    resp
+}
+
+fn format_offset_badge(offset_ms: i64) -> String {
+    let secs = offset_ms as f32 / 1000.0;
+    if offset_ms > 0 {
+        format!("+{secs:.1}s")
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+fn paint_lyrics_galley(
+    ui: &Ui,
+    pos: Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    blur_radius: f32,
+    active_glow: f32,
+) {
+    if blur_radius <= 0.15 {
+        if active_glow > 0.01 {
+            let glow_col = Color32::from_white_alpha((26.0 * active_glow) as u8);
+            for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+                ui.painter().galley_with_override_text_color(pos + vec2(dx, dy), galley.clone(), glow_col);
+            }
+        }
+        ui.painter().galley_with_override_text_color(pos, galley, color);
+        return;
+    }
+    // 24-point Vogel-spiral Gaussian disk: uniform non-banded coverage with zero spoked moire.
+    const SAMPLES: usize = 24;
+    const GOLDEN_ANGLE: f32 = 2.39996323;
+    let mut weights = [0.0_f32; SAMPLES];
+    let mut offsets = [Vec2::ZERO; SAMPLES];
+    let mut total_w = 0.0_f32;
+    for i in 0..SAMPLES {
+        let frac = (i as f32 + 0.5) / (SAMPLES as f32);
+        let norm_r = frac.sqrt();
+        let angle = (i as f32) * GOLDEN_ANGLE;
+        let r = blur_radius * norm_r;
+        offsets[i] = vec2(angle.cos() * r, angle.sin() * r);
+        let w = (-2.4 * norm_r * norm_r).exp();
+        weights[i] = w;
+        total_w += w;
+    }
+    // Slight >1.0 energy factor compensates for premultiplied dark-backdrop attenuation at wide radii.
+    let norm = 1.45 / total_w.max(0.001);
+    for i in 0..SAMPLES {
+        let tap_col = color.gamma_multiply((weights[i] * norm).clamp(0.02, 0.25));
+        ui.painter().galley_with_override_text_color(pos + offsets[i], galley.clone(), tap_col);
+    }
+}
+
+fn lyrics_view_mode(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
+    let pal_color = app.saved.theme_palette.color();
+    let lyrics = match app.lyrics.as_ref().map(|(_, words)| words) {
+        Some(Words::Ready(lyrics)) => lyrics,
+        Some(Words::Missing) => {
+            message(
+                ui,
+                icon::SUBTITLES,
+                "No lyrics for this song",
+                "YouTube Music and lrclib do not have them yet.",
+            );
+            ui.add_space(8.0);
+            let retry_rect = Rect::from_center_size(pos2(ui.available_rect_before_wrap().center().x, ui.cursor().top() + 16.0), vec2(156.0, 30.0));
+            if lyrics_mini_pill(ui, retry_rect, Id::new("lyrics-retry-missing"), "Search lrclib.net", false, pal_color, "Retry lookup on lrclib.net").clicked() {
+                out.push(Action::RefetchLyrics(true));
+            }
+            return;
+        }
+        Some(Words::Failed) => {
+            message(ui, icon::WARNING_CIRCLE, "Lyrics did not load", "Could not fetch lyrics right now.");
+            ui.add_space(8.0);
+            let retry_rect = Rect::from_center_size(pos2(ui.available_rect_before_wrap().center().x, ui.cursor().top() + 16.0), vec2(116.0, 30.0));
+            if lyrics_mini_pill(ui, retry_rect, Id::new("lyrics-retry-fail"), "Try again", false, pal_color, "Retry loading lyrics").clicked() {
+                out.push(Action::RefetchLyrics(false));
+            }
+            return;
+        }
+        Some(Words::Loading) | None => {
+            let pulse = veil(0.05 + 0.025 * (ui.input(|input| input.time) * 3.2).sin() as f32);
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            ui.add_space(18.0);
+            for share in [0.68, 0.88, 0.52, 0.78, 0.62, 0.42] {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                let w = row.width() * share;
+                let x = if app.saved.lyrics_align_center {
+                    row.center().x - w * 0.5
+                } else {
+                    row.left() + 4.0
+                };
+                let bar = Rect::from_min_size(pos2(x, row.top() + 8.0), vec2(w, 18.0));
+                ui.painter().rect_filled(bar, 6.0, pulse);
+            }
+            return;
+        }
+    };
+
+    let item = app.now_playing();
+    let vid = item.map(|it| it.video_id.clone()).unwrap_or_default();
+    let offset_ms = app.saved.lyrics_offsets.get(&vid).copied().unwrap_or(0);
+    let is_synced = lyrics.synced && app.saved.lyrics_synced_mode;
+    let align_center = app.saved.lyrics_align_center;
+    let romanize = app.saved.lyrics_romanized;
+
+    // 1. Sleek Top Controls Bar
+    let (ctrl_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let src_text = if is_synced { "Synced" } else { "Unsynced" };
+    label(
+        ui,
+        pos2(ctrl_row.left() + 2.0, ctrl_row.center().y),
+        Align2::LEFT_CENTER,
+        src_text,
+        sans(11.0),
+        Color32::from_white_alpha(125),
+        (ctrl_row.width() - 285.0).max(50.0),
+    );
+
+    let mut cx_r = ctrl_row.right();
+    let cy = ctrl_row.center().y;
+
+    // Alignment toggle
+    let al_rect = Rect::from_center_size(pos2(cx_r - 12.0, cy), vec2(24.0, 22.0));
+    if icon_button(
+        ui,
+        al_rect,
+        Id::new("lyr-align-btn"),
+        icon::TEXT_ALIGN_CENTER,
+        glyph(13.0),
+        if app.saved.lyrics_align_center { pal_color } else { MUTED },
+        if app.saved.lyrics_align_center { "Center aligned (click for left)" } else { "Left aligned (click for center)" },
+    )
+    .clicked()
+    {
+        out.push(Action::SetLyricsAlignCenter(!app.saved.lyrics_align_center));
+    }
+    cx_r -= 28.0;
+
+    // Font Size A+ / A-
+    let plus_rect = Rect::from_center_size(pos2(cx_r - 13.0, cy), vec2(24.0, 22.0));
+    if lyrics_mini_pill(ui, plus_rect, Id::new("lyr-font-up"), "A+", false, pal_color, "Increase lyric font size").clicked() {
+        out.push(Action::SetLyricsFontSize((app.saved.lyrics_font_size + 2.0).clamp(16.0, 36.0)));
+    }
+    cx_r -= 26.0;
+    let minus_rect = Rect::from_center_size(pos2(cx_r - 13.0, cy), vec2(24.0, 22.0));
+    if lyrics_mini_pill(ui, minus_rect, Id::new("lyr-font-down"), "A−", false, pal_color, "Decrease lyric font size").clicked() {
+        out.push(Action::SetLyricsFontSize((app.saved.lyrics_font_size - 2.0).clamp(16.0, 36.0)));
+    }
+    cx_r -= 30.0;
+
+    // Script Toggle: Original language script (default) vs Phonetic English-letter script (NOT translation)
+    let script_w = 56.0;
+    let script_rect = Rect::from_center_size(pos2(cx_r - script_w * 0.5, cy), vec2(script_w, 22.0));
+    let script_label = if romanize { "English" } else { "Original" };
+    let script_hint = if romanize {
+        "Phonetic English script (not translated) — click for original script"
+    } else {
+        "Original language script — click for phonetic English script (not translated)"
+    };
+    if lyrics_mini_pill(ui, script_rect, Id::new("lyr-romanize"), script_label, romanize, pal_color, script_hint).clicked() {
+        out.push(Action::SetLyricsRomanized(!romanize));
+    }
+    cx_r -= script_w + 6.0;
+
+    // Sync Offset Nudge (-0.5s | 0.0s | +0.5s) when synced
+    if lyrics.synced && !vid.is_empty() {
+        let p_rect = Rect::from_center_size(pos2(cx_r - 12.0, cy), vec2(22.0, 22.0));
+        if lyrics_mini_pill(ui, p_rect, Id::new("lyr-off-plus"), "+", false, pal_color, "Shift lyrics +0.5s earlier").clicked() {
+            out.push(Action::NudgeLyricsOffset(vid.clone(), 500));
+        }
+        cx_r -= 24.0;
+
+        if offset_ms != 0 {
+            let badge_w = 42.0;
+            let rst_rect = Rect::from_center_size(pos2(cx_r - badge_w * 0.5, cy), vec2(badge_w, 22.0));
+            if lyrics_mini_pill(ui, rst_rect, Id::new("lyr-off-reset"), &format_offset_badge(offset_ms), true, pal_color, "Click to reset sync offset").clicked() {
+                out.push(Action::NudgeLyricsOffset(vid.clone(), 0));
+            }
+            cx_r -= badge_w + 2.0;
+        }
+
+        let m_rect = Rect::from_center_size(pos2(cx_r - 12.0, cy), vec2(22.0, 22.0));
+        if lyrics_mini_pill(ui, m_rect, Id::new("lyr-off-minus"), "−", false, pal_color, "Shift lyrics −0.5s later").clicked() {
+            out.push(Action::NudgeLyricsOffset(vid.clone(), -500));
+        }
+    }
+
+    ui.add_space(4.0);
+
+    // 2. Scrollable Lyrics Body
+    let position = app.player.position_ms();
+    let effective_pos = (position as i64 + offset_ms).max(0) as u64;
+    let sung = if is_synced {
+        lyrics.lines.iter().rposition(|(start, _)| *start <= effective_pos)
+    } else {
+        None
+    };
+
+    if is_synced && app.playing() {
+        ui.ctx().request_repaint_after(Duration::from_millis(24));
+    }
+
+    let follow_id = Id::new(("lyrics-follow", &vid));
+    let moved = ui.data(|data| data.get_temp::<Option<usize>>(follow_id)) != Some(sung);
+    ui.data_mut(|data| data.insert_temp(follow_id, sung));
+
+    let body_rect = ui.available_rect_before_wrap();
+    let pointer_in_body = ui.rect_contains_pointer(body_rect);
+    let scroll_grace_id = Id::new(("lyrics-manual-scroll-time", &vid));
+    let catchup_id = Id::new(("lyrics-auto-scroll-catchup", &vid));
+    let now = ui.input(|i| i.time);
+    let user_scrolled = pointer_in_body && ui.input(|i| i.raw_scroll_delta.y.abs() > 0.1 || i.smooth_scroll_delta.y.abs() > 0.1);
+    if user_scrolled {
+        ui.data_mut(|data| {
+            data.insert_temp(scroll_grace_id, now);
+            data.insert_temp(catchup_id, true);
+        });
+    }
+
+    let last_manual_scroll = ui.data(|data| data.get_temp::<f64>(scroll_grace_id)).unwrap_or(0.0);
+    const MANUAL_SCROLL_GRACE_SECS: f64 = 3.5;
+    let in_grace_period = last_manual_scroll > 0.0 && (now - last_manual_scroll) < MANUAL_SCROLL_GRACE_SECS;
+    let mut needs_catchup = ui.data(|data| data.get_temp::<bool>(catchup_id)).unwrap_or(false);
+
+    if moved && in_grace_period {
+        ui.data_mut(|data| data.insert_temp(catchup_id, true));
+        needs_catchup = true;
+    }
+
+    let base_sz = app.saved.lyrics_font_size.clamp(18.0, 36.0);
+    let dim_unsung = app.saved.lyrics_dim_unsung.clamp(0.10, 0.80);
+    let sense = if lyrics.synced { Sense::click() } else { Sense::hover() };
+
+    let mut snap_back = false;
+    let top_pad = if is_synced { (body_rect.height() * 0.34).max(56.0) } else { 24.0 };
+    let bot_pad = if is_synced { (body_rect.height() * 0.45).max(72.0) } else { 48.0 };
+    let scroll_anim_id = Id::new(("lyrics-smooth-scroll-y", &vid));
+    let mut active_center_in_content: Option<f32> = None;
+
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(("lyrics-scroll", &vid))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, false]);
+    if is_synced && !in_grace_period && !user_scrolled {
+        if let Some(smooth_y) = ui.data(|d| d.get_temp::<f32>(scroll_anim_id)) {
+            scroll = scroll.vertical_scroll_offset(smooth_y);
+        }
+    }
+
+    let scroll_out = scroll.show(ui, |ui| {
+        let width = ui.available_width();
+        let content_top = ui.cursor().top();
+        ui.add_space(top_pad);
+
+            for (index, (start, line)) in lyrics.lines.iter().enumerate() {
+                if line.is_empty() {
+                    ui.add_space(16.0);
+                    continue;
+                }
+
+                let current = sung == Some(index);
+                let dist = sung.map_or(0usize, |s| s.abs_diff(index));
+                let lit = ui
+                    .ctx()
+                    .animate_bool_with_time(Id::new(("lyr-lit", &vid, index)), current || !is_synced, 0.28);
+
+                // Animated instrumental interlude (`♪`)
+                if line == "♪" {
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, 38.0), sense);
+                    if lyrics.synced && response.clicked() {
+                        let target_ms = (*start as i64 - offset_ms).max(0) as u64;
+                        out.push(Action::Seek(target_ms));
+                        snap_back = true;
+                    }
+                    if current {
+                        active_center_in_content = Some(rect.center().y - content_top);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let cx_dot = if align_center { rect.center().x } else { rect.left() + 26.0 };
+                        let cy_dot = rect.center().y;
+                        let next_start = lyrics.lines.get(index + 1).map(|(t, _)| *t).unwrap_or(start + 4000);
+                        let span = next_start.saturating_sub(*start).max(1500) as f32;
+                        let prog = if current {
+                            ((effective_pos.saturating_sub(*start)) as f32 / span).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        for d in 0..3 {
+                            let dx = cx_dot + (d as f32 - 1.0) * 14.0;
+                            let threshold = (d as f32 + 0.5) / 3.0;
+                            let wave = if current {
+                                0.55 + 0.45 * ((now * 3.8 - d as f64 * 0.7).sin() as f32 * 0.5 + 0.5)
+                            } else {
+                                0.25
+                            };
+                            let alpha = if current && prog >= threshold { 1.0 } else { wave * if current { 0.85 } else { 0.45 } };
+                            let rad = if current { 4.2 + 1.0 * wave } else { 3.2 };
+                            ui.painter().circle_filled(pos2(dx, cy_dot), rad, Color32::WHITE.gamma_multiply(alpha));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    continue;
+                }
+
+                let shown_line = if romanize {
+                    crate::ytm::romanize_line(line)
+                } else {
+                    line.clone()
+                };
+                let font = if current { bold(base_sz) } else { medium(base_sz) };
+                let text_max_w = (width - 56.0).max(120.0);
+
+                let mut job = LayoutJob::simple(shown_line, font, TEXT, text_max_w);
+                if align_center {
+                    job.halign = Align::Center;
+                }
+                job.wrap = TextWrapping {
+                    max_width: text_max_w,
+                    max_rows: usize::MAX,
+                    break_anywhere: false,
+                    overflow_character: None,
+                };
+                let galley = ui.painter().layout_job(job);
+                let row_h = galley.size().y + 22.0;
+                let (rect, response) = ui.allocate_exact_size(vec2(width, row_h), sense);
+
+                if lyrics.synced && response.clicked() {
+                    let target_ms = (*start as i64 - offset_ms).max(0) as u64;
+                    out.push(Action::Seek(target_ms));
+                    snap_back = true;
+                }
+
+                if current {
+                    active_center_in_content = Some(rect.center().y - content_top);
+                }
+
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+
+                let hover = hover_of(ui, &response);
+                if hover > 0.05 && !current {
+                    ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), 8.0, Color32::from_white_alpha((12.0 * hover) as u8));
+                }
+
+                // Sharp current + 1-line prev/next (dist <= 1); progressive blur & dim for dist >= 2
+                let (base_alpha, base_blur) = if !is_synced {
+                    (0.92, 0.0)
+                } else if current {
+                    (1.0, 0.0)
+                } else {
+                    match dist {
+                        1 => (dim_unsung.max(0.58), 0.0),
+                        2 => (dim_unsung.max(0.38), 2.6),
+                        3 => (dim_unsung.max(0.24), 4.2),
+                        _ => (dim_unsung.max(0.14), 5.8),
+                    }
+                };
+                let target_alpha = (base_alpha + (1.0 - base_alpha) * 0.80 * hover).clamp(0.12, 1.0);
+                let target_blur = base_blur * (1.0 - hover);
+                let eff_alpha = ui.ctx().animate_value_with_time(Id::new(("lyr-alpha", &vid, index)), target_alpha, 0.42);
+                let eff_blur = ui.ctx().animate_value_with_time(Id::new(("lyr-blur", &vid, index)), target_blur, 0.42);
+                let ink = Color32::WHITE.gamma_multiply(eff_alpha);
+
+                let text_pos = if align_center {
+                    pos2(rect.center().x, rect.center().y - galley.size().y * 0.5)
+                } else {
+                    pos2(rect.left() + 4.0, rect.center().y - galley.size().y * 0.5)
+                };
+
+                let active_glow = if current && is_synced { lit } else { 0.0 };
+                paint_lyrics_galley(ui, text_pos, galley, ink, eff_blur, active_glow);
+
+                // Hover timestamp badge on synced lyrics
+                if lyrics.synced && hover > 0.20 {
+                    let ts_str = clock(*start);
+                    ui.painter().text(
+                        pos2(rect.right() - 6.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        ts_str,
+                        sans(11.0),
+                        Color32::from_white_alpha((165.0 * hover) as u8),
+                    );
+                }
+
+                if lyrics.synced {
+                    point_at(&response);
+                    describe(&response, "Click to seek to this line");
+                }
+            }
+
+            ui.add_space(bot_pad);
+        });
+
+    if snap_back {
+        ui.data_mut(|data| {
+            data.insert_temp(scroll_grace_id, 0.0);
+            data.insert_temp(catchup_id, false);
+        });
+    }
+
+    if is_synced {
+        let max_scroll = (scroll_out.content_size.y - body_rect.height()).max(0.0);
+        if (!in_grace_period || snap_back) && !user_scrolled {
+            if let Some(center_y) = active_center_in_content {
+                let target_y = (center_y - body_rect.height() * 0.44).clamp(0.0, max_scroll);
+                let curr_y = ui.data(|d| d.get_temp::<f32>(scroll_anim_id)).unwrap_or(target_y);
+                let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+                let factor = 1.0 - (-dt * 7.5).exp();
+                let next_y = if (target_y - curr_y).abs() < 0.4 {
+                    target_y
+                } else {
+                    curr_y + (target_y - curr_y) * factor
+                };
+                ui.data_mut(|d| d.insert_temp(scroll_anim_id, next_y));
+                if (target_y - next_y).abs() >= 0.4 {
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            ui.data_mut(|d| d.insert_temp(scroll_anim_id, scroll_out.state.offset.y));
+        }
+    }
+
+    // Floating "Sync to live" pill if user manually scrolled away while playing
+    if is_synced && (in_grace_period || needs_catchup) {
+        let pill_w = 112.0;
+        let pill_rect = Rect::from_center_size(pos2(body_rect.center().x, body_rect.bottom() - 22.0), vec2(pill_w, 28.0));
+        let pill_resp = ui.interact(pill_rect, Id::new("lyr-sync-live"), Sense::click());
+        let p_hov = hover_of(ui, &pill_resp);
+        ui.painter().rect_filled(pill_rect, 14.0, pal_color.lerp_to_gamma(Color32::WHITE, 0.15 * p_hov));
+        let ink = contrast_text_for(pal_color);
+        ui.painter().text(pill_rect.center(), Align2::CENTER_CENTER, "Sync to live", bold(11.5), ink);
+        describe(&pill_resp, "Jump back to current lyric line");
+        if pill_resp.clicked() {
+            ui.data_mut(|data| {
+                data.insert_temp(scroll_grace_id, 0.0);
+                data.insert_temp(catchup_id, true);
+            });
+        }
+    }
+}
+
+fn queue_row(ui: &Ui, app: &App, item: &Item, slot: Rect, hover: f32) -> (Pos2, f32) {
+    ui.painter()
+        .rect_filled(slot.expand2(vec2(8.0, 0.0)), ROW_RADIUS, veil(0.06 * hover));
+    let art = Rect::from_min_size(pos2(slot.left(), slot.center().y - 20.0), Vec2::splat(40.0));
+    artwork(ui, &app.art, app.saved.covers.of(item), art, 5.0);
+    let (left, width) = (art.right() + 12.0, slot.right() - art.right() - 44.0);
+    label(
+        ui,
+        pos2(left, slot.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        &item.title,
+        medium(13.5),
+        TEXT,
+        width,
+    );
+    (pos2(left, slot.center().y + 9.0), width)
+}
+
+fn queue_rows(app: &App, ui: &mut Ui, heading: bool, out: &mut Vec<Action>) -> bool {
+    let queue = &app.saved.queue;
+    let upcoming = app.saved.current.map_or(0, |current| current + 1);
+    if upcoming >= queue.len() {
+        return false;
+    }
+    if heading {
+        eyebrow(ui, "Next up", 0.0);
+    }
+
+    let filter_id = Id::new("queue-filter-text");
+    let mut filter_text = ui.data(|d| d.get_temp::<String>(filter_id)).unwrap_or_default();
+
+    let search_w = ui.available_width();
+    let (search_row, _) = ui.allocate_exact_size(vec2(search_w, 26.0), Sense::hover());
+    ui.painter().rect_filled(search_row, 13.0, veil(0.035));
+    ui.painter().rect_stroke(search_row, 13.0, Stroke::new(1.0_f32, veil(0.07)), StrokeKind::Inside);
+    ui.painter().text(pos2(search_row.left() + 10.0, search_row.center().y), Align2::LEFT_CENTER, icon::MAGNIFYING_GLASS, glyph(12.0), MUTED);
+
+    let edit_rect = Rect::from_min_max(pos2(search_row.left() + 26.0, search_row.top() + 2.0), pos2(search_row.right() - 24.0, search_row.bottom() - 2.0));
+    let mut edit_ui = ui.new_child(UiBuilder::new().max_rect(edit_rect));
+    let mut new_text = filter_text.clone();
+    let edit_resp = edit_ui.add(egui::TextEdit::singleline(&mut new_text).hint_text("").frame(false));
+    if edit_resp.changed() {
+        filter_text = new_text.clone();
+        ui.data_mut(|d| d.insert_temp(filter_id, new_text));
+    }
+    if !filter_text.is_empty() {
+        let clear_rect = Rect::from_center_size(pos2(search_row.right() - 12.0, search_row.center().y), vec2(16.0, 16.0));
+        let clear_resp = ui.interact(clear_rect, Id::new("clear-queue-filter"), Sense::click());
+        ui.painter().text(clear_rect.center(), Align2::CENTER_CENTER, icon::X, glyph(11.0), MUTED);
+        if clear_resp.clicked() {
+            ui.data_mut(|d| d.insert_temp(filter_id, String::new()));
+            filter_text.clear();
+        }
+    }
+    ui.add_space(6.0);
+
+    if !filter_text.is_empty() {
+        let query_lower = filter_text.to_lowercase();
+        let matching: Vec<(usize, &Item)> = (upcoming..queue.len())
+            .filter_map(|idx| {
+                let it = &queue[idx];
+                if it.title.to_lowercase().contains(&query_lower) || it.subtitle.to_lowercase().contains(&query_lower) {
+                    Some((idx, it))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if matching.is_empty() {
+            label(ui, pos2(ui.cursor().left() + 10.0, ui.cursor().top() + 12.0), Align2::LEFT_CENTER, "No upcoming tracks match filter", sans(12.5), MUTED, search_w);
+            ui.add_space(32.0);
+            return true;
+        }
+
+        for (actual_idx, item) in matching {
+            let (slot, response) = ui.allocate_exact_size(vec2(ui.available_width(), QUEUE_ROW), Sense::click());
+            let hover = hover_of(ui, &response);
+            queue_row(ui, app, item, slot, hover);
+            if response.clicked() {
+                out.push(Action::Jump(actual_idx));
+            }
+        }
+        return true;
+    }
+
+    let top = ui.cursor().top();
+    let pointer = ui.ctx().pointer_interact_pos();
+    let grab = Id::new("queue-grab");
+    let rows: Vec<(Rect, Response)> = (upcoming..queue.len())
+        .map(|_| ui.allocate_exact_size(vec2(ui.available_width(), QUEUE_ROW), Sense::click_and_drag()))
+        .collect();
+    let carried = rows.iter().position(|(_, row)| row.dragged() || row.drag_stopped());
+    if let (Some((slot, _)), Some(pointer)) = (rows.iter().find(|(_, row)| row.drag_started()), pointer) {
+        ui.data_mut(|data| data.insert_temp(grab, pointer.y - slot.top()));
+    }
+    let held = ui.data(|data| data.get_temp::<f32>(grab)).unwrap_or(QUEUE_ROW / 2.0);
+    let moving = carried.zip(pointer).map(|(from, pointer)| {
+        let lifted = pointer.y - held;
+        let over = ((lifted + QUEUE_ROW / 2.0 - top) / QUEUE_ROW).floor().max(0.0) as usize;
+        (from, over.min(rows.len() - 1), lifted)
+    });
+    let glide = if moving.is_some() { 0.12 } else { 0.0 };
+    for (at, (slot, response)) in rows.iter().enumerate() {
+        let (index, item) = (upcoming + at, &queue[upcoming + at]);
+        let aside = match moving {
+            Some((from, to, _)) if from < at && at <= to => -QUEUE_ROW,
+            Some((from, to, _)) if to <= at && at < from => QUEUE_ROW,
+            _ => 0.0,
+        };
+        let aside = ui.ctx().animate_value_with_time(response.id.with("aside"), aside, glide);
+        let slot = slot.translate(vec2(0.0, aside));
+        if moving.is_some_and(|(from, ..)| from == at) || !ui.is_rect_visible(slot) {
+            continue;
+        }
+        let hover = hover_of(ui, response);
+        let (below, width) = queue_row(ui, app, item, slot, hover);
+        byline(ui, out, item, response.id.with("artist"), below, sans(12.5), width);
+        describe(response, &item.title);
+        if hover > 0.0 {
+            let close = Rect::from_center_size(pos2(slot.right() - 12.0, slot.center().y), Vec2::splat(28.0));
+            let tone = MUTED.gamma_multiply(hover);
+            if icon_button(
+                ui,
+                close,
+                response.id.with("remove"),
+                icon::X,
+                glyph(13.0),
+                tone,
+                "Remove from queue",
+            )
+            .clicked()
+            {
+                out.push(Action::Remove(index));
+            }
+        }
+        if response.clicked() {
+            out.push(Action::Jump(index));
+        }
+    }
+
+    let Some((from, to, lifted)) = moving else { return true };
+    let (slot, response) = &rows[from];
+    if response.drag_stopped() {
+        let gap = if to > from { to + 1 } else { to };
+        out.push(Action::Move(upcoming + from, upcoming + gap));
+        return true;
+    }
+
+    if let Some(pos) = pointer {
+        let clip = ui.clip_rect();
+        let edge_margin = 55.0;
+        let mut scroll_dy = 0.0;
+        if pos.y < clip.top() + edge_margin {
+            let dist = (clip.top() + edge_margin - pos.y).clamp(0.0, edge_margin);
+            scroll_dy = (dist / edge_margin).powf(1.4) * 16.0;
+        } else if pos.y > clip.bottom() - edge_margin {
+            let dist = (pos.y - (clip.bottom() - edge_margin)).clamp(0.0, edge_margin);
+            scroll_dy = -((dist / edge_margin).powf(1.4) * 16.0);
+        }
+        if scroll_dy.abs() > 0.001 {
+            ui.scroll_with_delta(vec2(0.0, scroll_dy));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let lifted = slot.translate(vec2(0.0, lifted - slot.top()));
+    let plate = lifted.expand2(vec2(8.0, 0.0));
+    let layer = egui::LayerId::new(egui::Order::Tooltip, grab);
+    let ghost = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(lifted));
+    let shadow = Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: shade(0.5),
+    };
+    ghost.painter().add(shadow.as_shape(plate, ROW_RADIUS));
+    ghost.painter().rect_filled(plate, ROW_RADIUS, FLOATING);
+    let item = &queue[upcoming + from];
+    let (below, width) = queue_row(&ghost, app, item, lifted, 0.0);
+    label(&ghost, below, Align2::LEFT_CENTER, &item.subtitle, sans(12.5), MUTED, width);
+    true
+}
+
+fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
+    let area = ui.max_rect();
+    let Some(item) = app.now_playing() else { return PANEL };
+    let shown = entrance(ui, Id::new("now-playing"));
+    ui.set_opacity(shown);
+    let cover = app.saved.covers.of(item);
+    let pal_color = app.saved.theme_palette.color();
+    let lyrics = app.saved.lyrics_open;
+    let focus_lyrics = lyrics && app.saved.lyrics_focus_mode;
+
+    let tint = |size: f32| app.art.get(ui.ctx(), cover, size).map(|picture| picture.tint);
+    let glow = mood(ui, "stage", tint(STAGE_ART).or_else(|| tint(BAR_ART)), PANEL, 0.46);
+    let mut glow = dimmed(glow, STAGE_LUMINANCE);
+    match app.art.get(ui.ctx(), cover, 1.0) {
+        Some(blur) => {
+            let fill = Rect::from_center_size(area.center(), Vec2::splat(area.width().max(area.height())));
+            let dark = Color32::from_gray(STAGE_BLUR);
+            egui::Image::from_texture((blur.id, fill.size())).tint(dark).paint_at(ui, fill);
+            wash(ui.painter(), area, Color32::TRANSPARENT, PANEL);
+            let scale = |channel: u8| (channel as u16 * STAGE_BLUR as u16 / 255) as u8;
+            glow = Color32::from_rgb(scale(blur.tint.r()), scale(blur.tint.g()), scale(blur.tint.b()));
+        }
+        None => wash(ui.painter(), area, glow, PANEL),
+    }
+
+    let close = Rect::from_center_size(area.min + vec2(44.0, 42.0), Vec2::splat(38.0));
+    if icon_button(ui, close, Id::new("stage-close"), icon::CARET_DOWN, glyph(19.0), MUTED, "Collapse").clicked() {
+        out.push(Action::Expand(false));
+    }
+
+    if focus_lyrics {
+        // Focus / Cinema Lyrics Stage: compact header + wide centered editorial lyrics
+        let max_w = (area.width() - 120.0).clamp(360.0, 780.0);
+        let top_rect = Rect::from_center_size(pos2(area.center().x, area.top() + 44.0), vec2(max_w, 52.0));
+        let art = Rect::from_min_size(top_rect.min + vec2(0.0, 3.0), Vec2::splat(46.0));
+        artwork(ui, &app.art, cover, art, 8.0);
+        let t_left = art.right() + 14.0;
+        let t_w = (top_rect.width() - 210.0).max(120.0);
+        label(ui, pos2(t_left, top_rect.center().y - 9.0), Align2::LEFT_CENTER, &item.title, bold(16.0), Color32::WHITE, t_w);
+        byline(ui, out, item, Id::new("focus-stage-artist"), pos2(t_left, top_rect.center().y + 10.0), sans(13.0), t_w);
+
+        let split_rect = Rect::from_center_size(pos2(top_rect.right() - 48.0, top_rect.center().y), vec2(92.0, 28.0));
+        if lyrics_mini_pill(ui, split_rect, Id::new("stage-exit-focus"), "Split view", false, pal_color, "Return to Split Stage").clicked() {
+            out.push(Action::SetLyricsFocusMode(false));
+        }
+
+        let body = Rect::from_min_max(pos2(top_rect.left(), top_rect.bottom() + 14.0), pos2(top_rect.right(), area.bottom() - 16.0));
+        let mut list = ui.new_child(UiBuilder::new().id_salt("stage-focus-lyrics").max_rect(body));
+        lyrics_view_mode(app, &mut list, out);
+        return PANEL.lerp_to_gamma(glow, shown);
+    }
+
+    // Rebalanced Split Stage (Reference 1): wide borderless lyrics column when Lyrics tab is active
+    let column = if lyrics {
+        (area.width() * 0.50).clamp(400.0, 680.0)
+    } else {
+        (area.width() * 0.34).clamp(320.0, 440.0)
+    };
+    let stage = Rect::from_min_max(area.min, pos2(area.right() - column - 32.0, area.bottom()));
+    let side = (stage.width() - 96.0).min(stage.height() - 230.0).clamp(120.0, STAGE_ART);
+
+    let centered = |text: &str, font: FontId, color: Color32, rows: usize| {
+        let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.halign = Align::Center;
+        job.wrap = TextWrapping {
+            max_width: (stage.width() - 64.0).min(side.max(440.0)),
+            max_rows: rows,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        };
+        ui.painter().layout_job(job)
+    };
+    let size = match item.title.chars().count() {
+        0..=18 => 48.0,
+        19..=40 => 38.0,
+        _ => 32.0,
+    };
+    let title = centered(&item.title, display(size), TEXT, 2);
+    let artist = centered(&item.subtitle, sans(16.0), MUTED, 1);
+    let block = side + 28.0 + title.size().y + 8.0 + artist.size().y;
+    let top = (stage.center().y - block / 2.0).max(stage.top() + 56.0);
+    let art = Rect::from_min_size(pos2(stage.center().x - side / 2.0, top), Vec2::splat(side));
+    let shadow = Shadow {
+        offset: [0, 22],
+        blur: 56,
+        spread: 0,
+        color: shade(0.45),
+    };
+    ui.painter().add(shadow.as_shape(art, 18.0));
+    artwork(ui, &app.art, cover, art, 18.0);
+    let below = art.bottom() + 28.0;
+    let lower = below + title.size().y + 8.0;
+    ui.painter().galley(pos2(stage.center().x, below), title, TEXT);
+    let origin = pos2(stage.center().x, lower);
+    ui.painter().galley(origin, artist.clone(), MUTED);
+    artist_links(ui, out, item, Id::new("stage-artist"), origin, &artist);
+
+    // Open borderless right stage area (Reference 1: no boxed dark container)
+    let card = Rect::from_min_max(
+        pos2(stage.right(), area.top() + 28.0),
+        pos2(area.right() - 32.0, area.bottom() - 16.0),
+    );
+    if !lyrics {
+        ui.painter().rect_filled(card, 18.0, shade(0.22));
+    }
+
+    let tab_y = card.top() + 8.0;
+    let mut at = pos2(card.left() + if lyrics { 4.0 } else { 18.0 }, tab_y);
+    for (text, shows_lyrics) in [("UP NEXT", false), ("LYRICS", true)] {
+        let tab_resp = underline_tab(ui, at, Id::new(("stage-tab", text)), text, lyrics == shows_lyrics, Color32::WHITE, false);
+        if tab_resp.clicked() {
+            out.push(Action::ShowLyrics(shows_lyrics));
+        }
+        at.x = tab_resp.rect.right() + 12.0;
+    }
+
+    if lyrics {
+        let focus_rect = Rect::from_center_size(pos2(card.right() - 14.0, tab_y + 16.0), vec2(26.0, 26.0));
+        if icon_button(ui, focus_rect, Id::new("stage-enter-focus"), icon::ARROWS_OUT_SIMPLE, glyph(15.0), MUTED, "Focus Cinema Lyrics").clicked() {
+            out.push(Action::SetLyricsFocusMode(true));
+        }
+    }
+
+    let body = Rect::from_min_max(pos2(card.left(), card.top() + 52.0), card.max);
+    let mut list = ui.new_child(UiBuilder::new().id_salt("stage-card").max_rect(body));
+    if lyrics {
+        lyrics_view_mode(app, &mut list, out);
+    } else {
+        let margin = Margin {
+            left: 20,
+            right: 20,
+            top: 6,
+            bottom: 14,
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("stage-queue-scroll")
+            .auto_shrink(false)
+            .show(&mut list, |ui| {
+                Frame::new().inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if !queue_rows(app, ui, false, out) {
+                        message(ui, icon::QUEUE, "Nothing queued", "Songs you add line up here.");
+                    }
+                });
+            });
+    }
+    PANEL.lerp_to_gamma(glow, shown)
+}
+
+fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
+    let bar = ui.max_rect();
+    let (deck, rounding) = match app.saved.bar_layout {
+        BarLayout::Docked => (bar, 0.0),
+        BarLayout::FloatingPill | BarLayout::MiniCapsule => (bar, bar.height() * 0.5),
+    };
+    let mid = deck.center().y + 2.0;
+    let item = app.now_playing();
+    let p_dur = app.player.duration_ms();
+    let duration = if p_dur > 0 {
+        p_dur
+    } else {
+        item.and_then(|it| parse_duration_str_to_ms(&it.duration)).unwrap_or(0)
+    };
+    let cur_pos = if app.playing() {
+        app.player.position_ms()
+    } else {
+        app.resume_at.unwrap_or_else(|| app.player.position_ms())
+    }.min(duration);
+    if app.playing() {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    let cover = item.map(|item| app.saved.covers.of(item));
+    let tint = cover
+        .and_then(|cover| app.art.get(ui.ctx(), cover, BAR_ART))
+        .map(|picture| picture.tint);
+    let pal_color = app.saved.theme_palette.color();
+
+    let floating = app.saved.bar_layout != BarLayout::Docked;
+    let unified = app.saved.bar_backdrop == crate::app::PanelBackdrop::Unified;
+    // Unified removes the plate entirely when the deck is docked into the page
+    // frame; a floating deck still needs a glass veil, otherwise its controls
+    // sit unreadable on top of the page content.
+    let bare = unified && !floating;
+
+    // Floating bar drop shadow so it visibly pops above page content
+    if floating && !bare {
+        ui.painter().rect_filled(deck.translate(vec2(0.0, 4.0)), rounding, Color32::from_black_alpha(85));
+        ui.painter().rect_filled(deck.translate(vec2(0.0, 10.0)).expand(2.0), rounding + 2.0, Color32::from_black_alpha(45));
+        ui.painter().rect_filled(deck.translate(vec2(0.0, 18.0)).expand(5.0), rounding + 4.0, Color32::from_black_alpha(20));
+    }
+
+    // Deck Background: Glass / Translucent / Solid / Artwork / Unified + Opacity / Grain
+    let opacity = match app.saved.bar_backdrop {
+        crate::app::PanelBackdrop::Solid => 1.0,
+        crate::app::PanelBackdrop::Translucent => app.saved.bar_opacity.clamp(0.15, 1.0) * 0.5,
+        crate::app::PanelBackdrop::Unified if floating => 0.62,
+        crate::app::PanelBackdrop::Unified => 0.0,
+        _ => app.saved.bar_opacity.clamp(0.15, 1.0),
+    };
+    let mut deck_base = if floating {
+        if app.saved.theme_mode == ThemeMode::Light {
+            Color32::from_rgb(245, 245, 248)
+        } else {
+            Color32::from_rgb(20, 21, 26)
+        }
+    } else {
+        PANEL
+    };
+    // Sheer glass: lift the plate above the canvas behind it so it reads.
+    if app.saved.bar_backdrop == crate::app::PanelBackdrop::Translucent {
+        deck_base = deck_base.lerp_to_gamma(Color32::from_rgb(140, 146, 158), 0.30);
+    }
+    // Artwork backdrop: blend the deck plate toward the playing cover's tint.
+    if app.saved.bar_backdrop == crate::app::PanelBackdrop::Artwork {
+        if let Some(tint) = tint {
+            deck_base = deck_base.lerp_to_gamma(tint, 0.38);
+        }
+    }
+    let bg_color = Color32::from_rgba_unmultiplied(deck_base.r(), deck_base.g(), deck_base.b(), (opacity * 255.0) as u8);
+    if !bare {
+        ui.painter().rect_filled(deck, rounding, bg_color);
+    }
+    // Light accents (e.g. Monochrome Glass) would wash the whole deck out and
+    // hide the white transport controls, so dim light glow tints back down.
+    let active_tint = tint
+        .or_else(|| Some(pal_color))
+        .map(|c| if is_light_color(c) { c.gamma_multiply(0.45) } else { c });
+    let glow_left = mood(ui, "bar-glow-left", active_tint, PANEL, 0.42 * opacity);
+    let glow_mid = mood(ui, "bar-glow-mid", active_tint, PANEL, 0.14 * opacity);
+    let glow_right = mood(ui, "bar-glow-right", active_tint, PANEL, 0.03 * opacity);
+    if !bare {
+        if rounding > 0.0 {
+            paint_rounded_gradient(ui.painter(), deck, rounding, glow_left, glow_right);
+        } else {
+            horizontal_wash_3(ui.painter(), deck, glow_left, glow_mid, glow_right);
+        }
+        if app.saved.bar_layout == BarLayout::FloatingPill || app.saved.bar_layout == BarLayout::MiniCapsule {
+            ui.painter().rect_stroke(
+                deck,
+                rounding,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(36)),
+                StrokeKind::Inside,
+            );
+        }
+        if app.saved.bar_grain {
+            paint_glass_grain(ui.painter(), deck, rounding, app.saved.bar_grain_strength);
+        }
+    }
+
+    if app.saved.bar_layout == BarLayout::MiniCapsule {
+        let pal_color = app.saved.theme_palette.color();
+        let art_center = pos2(deck.left() + 28.0, mid);
+        let angle = if app.playing() && !app.saved.performance_mode {
+            let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));
+            if !minimized {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+            (ui.ctx().input(|i| i.time) * 1.5) as f32
+        } else {
+            0.0
+        };
+        let cover_str = item.map_or("", |it| app.saved.covers.of(it));
+        rotating_circular_artwork(ui, &app.art, cover_str, art_center, 18.0, angle, pal_color);
+
+        let title_x = deck.left() + 54.0;
+        let title_w = (deck.center().x - 70.0 - title_x).max(60.0);
+        let title_str = item.map_or("AURI", |it| it.title.as_str());
+        let sub_str = item.map_or("Ready", |it| it.subtitle.as_str());
+        label(ui, pos2(title_x, mid - 8.0), Align2::LEFT_CENTER, title_str, medium(12.0), TEXT, title_w);
+        label(ui, pos2(title_x, mid + 8.0), Align2::LEFT_CENTER, sub_str, sans(10.0), MUTED, title_w);
+
+        let play_center = pos2(deck.center().x + 20.0, mid);
+        let play_rect = Rect::from_center_size(play_center, vec2(30.0, 30.0));
+        let play_resp = ui.interact(play_rect, Id::new("capsule-bar-play"), Sense::click());
+        let active = item.is_some();
+        ui.painter().circle_filled(play_center, 14.0, if active { TEXT } else { veil(0.14) });
+        let symbol = if app.playing() { icon::PAUSE } else { icon::PLAY };
+        ui.painter().text(play_center, Align2::CENTER_CENTER, symbol, solid(14.0), if active { PANEL } else { FAINT });
+        if play_resp.clicked() {
+            out.push(Action::Toggle);
+        }
+
+        let prev_rect = Rect::from_center_size(pos2(play_center.x - 30.0, mid), vec2(24.0, 24.0));
+        if icon_button(ui, prev_rect, Id::new("capsule-bar-prev"), icon::SKIP_BACK, solid(13.0), if active { TEXT } else { FAINT }, "Previous").clicked() {
+            out.push(Action::Previous);
+        }
+
+        let next_rect = Rect::from_center_size(pos2(play_center.x + 30.0, mid), vec2(24.0, 24.0));
+        if icon_button(ui, next_rect, Id::new("capsule-bar-next"), icon::SKIP_FORWARD, solid(13.0), if active { TEXT } else { FAINT }, "Next").clicked() {
+            out.push(Action::Next);
+        }
+
+        let vol_rect = Rect::from_center_size(pos2(deck.right() - 56.0, mid), vec2(24.0, 24.0));
+        let vol_resp = icon_button(
+            ui,
+            vol_rect,
+            Id::new("capsule-bar-vol"),
+            if app.saved.volume <= 0.001 { icon::SPEAKER_SIMPLE_SLASH } else { icon::SPEAKER_HIGH },
+            glyph(14.0),
+            MUTED,
+            &format!("Volume: {:.0}% (Scroll to adjust)", app.saved.volume * 100.0),
+        );
+        let scroll_delta = ui.input(|i| i.raw_scroll_delta.y);
+        if vol_resp.hovered() && scroll_delta.abs() > 0.1 {
+            let next_vol = (app.saved.volume + scroll_delta.signum() * 0.05).clamp(0.0, 1.0);
+            out.push(Action::Volume(next_vol));
+        }
+        if vol_resp.clicked() {
+            let next_vol = if app.saved.volume > 0.05 { 0.0 } else { 0.70 };
+            out.push(Action::Volume(next_vol));
+        }
+
+        let expand_rect = Rect::from_center_size(pos2(deck.right() - 26.0, mid), vec2(24.0, 24.0));
+        let exp_symbol = if app.expanded { icon::ARROWS_IN_SIMPLE } else { icon::ARROWS_OUT_SIMPLE };
+        if icon_button(ui, expand_rect, Id::new("capsule-bar-exp"), exp_symbol, glyph(13.0), MUTED, "Toggle Now Playing").clicked() {
+            out.push(Action::Expand(!app.expanded));
+        }
+
+        // Compact scrubber centered under the prev/play/next cluster.
+        let scrub_track = Rect::from_center_size(pos2(play_center.x, deck.bottom() - 4.5), vec2(150.0, 3.0));
+        let sense = if duration > 0 { Sense::click_and_drag() } else { Sense::hover() };
+        let scrub_resp = ui.interact(scrub_track.expand(4.0), Id::new("capsule-bar-scrub"), sense);
+        if let (true, Some(pointer)) = (scrub_resp.dragged() || scrub_resp.clicked(), scrub_resp.interact_pointer_pos()) {
+            if duration > 0 {
+                let fraction = ((pointer.x - scrub_track.left()) / scrub_track.width()).clamp(0.0, 1.0);
+                out.push(Action::Seek((fraction * duration as f32) as u64));
+            }
+        }
+        let pos_ms = cur_pos;
+        let frac = if duration > 0 { (pos_ms as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
+        ui.painter().rect_filled(scrub_track, 1.5, veil(0.14));
+        let fill_rect = Rect::from_min_size(scrub_track.min, vec2(scrub_track.width() * frac, 3.0));
+        ui.painter().rect_filled(fill_rect, 1.5, pal_color);
+        let thumb_x = scrub_track.left() + scrub_track.width() * frac;
+        ui.painter().circle_filled(pos2(thumb_x, scrub_track.center().y), 4.0, pal_color);
+        ui.painter().circle_filled(pos2(thumb_x, scrub_track.center().y), 1.8, Color32::WHITE);
+
+        return Scrub {
+            played: frac,
+            buffered: if item.is_some() { app.player.buffered() } else { 0.0 },
+            hover: scrub_resp.hovered() as i32 as f32,
+        };
+    }
+
+    let backdrop = ui.interact(deck, Id::new("bar-backdrop"), Sense::click());
+    if backdrop.clicked() && item.is_some() {
+        out.push(Action::Expand(!app.expanded));
+    }
+
+    // YouTube-Music-style center block: the transport row sits slightly above
+    // center with an always-visible scrubber and time labels below it.
+    let (row_y, scrub_y) = match app.saved.bar_layout {
+        BarLayout::FloatingPill => (mid - 15.0, mid + 15.0),
+        _ => (mid - 16.0, mid + 22.0),
+    };
+    // Floating decks get a compact scrubber tucked under the transport
+    // buttons instead of the wide docked-style line.
+    let half = if app.saved.bar_layout == BarLayout::FloatingPill {
+        110.0
+    } else {
+        (deck.width() * 0.30).clamp(120.0, 320.0)
+    };
+    let (track_rect, zone) = {
+        let track = Rect::from_min_max(
+            pos2(deck.center().x - half, scrub_y - 1.5),
+            pos2(deck.center().x + half, scrub_y + 1.5),
+        );
+        let zone = track.expand2(vec2(4.0, 8.0));
+        (track, zone)
+    };
+    let sense = if duration > 0 { Sense::click_and_drag() } else { Sense::hover() };
+    let scrubber = ui.interact(zone, Id::new("scrubber"), sense);
+    if duration > 0 {
+        point_at(&scrubber);
+    }
+    let fraction_at = |pointer: Pos2| ((pointer.x - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
+    let pointed = scrubber.interact_pointer_pos().map(fraction_at);
+    let mut position = cur_pos;
+    if let (true, Some(fraction)) = (scrubber.dragged() || scrubber.is_pointer_button_down_on(), pointed) {
+        position = (fraction * duration as f32) as u64;
+    }
+    if let (true, Some(fraction)) = (scrubber.clicked() || scrubber.drag_stopped(), pointed) {
+        out.push(Action::Seek((fraction * duration as f32) as u64));
+    }
+    let played_frac = if duration > 0 { (position as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let scrub = Scrub {
+        played: played_frac,
+        buffered: if item.is_some() { app.player.buffered() } else { 0.0 },
+        hover: ui
+            .ctx()
+            .animate_bool_with_time(scrubber.id, scrubber.hovered() || scrubber.dragged(), HOVER_TIME),
+    };
+
+    let scrub_h = 3.0 + 1.0 * scrub.hover;
+    let track = Rect::from_min_size(pos2(track_rect.left(), track_rect.center().y - scrub_h * 0.5), vec2(track_rect.width(), scrub_h));
+    let span = |fraction: f32| Rect::from_min_size(track.min, vec2(track.width() * fraction, scrub_h));
+    let track_bg = if app.saved.bar_layout == BarLayout::Docked { veil(0.12) } else { veil(0.18) };
+    ui.painter().rect_filled(track, 1.5, track_bg);
+    ui.painter().rect_filled(span(scrub.buffered), 1.5, veil(0.28));
+    let played = span(scrub.played);
+    // Dark under-edge so a light accent (Monochrome Glass) fill stays readable
+    // over glass decks and light artwork bleed-through.
+    if is_light_color(pal_color) && played.width() > 0.5 {
+        ui.painter().rect_filled(played.expand(1.0), 1.5, Color32::from_black_alpha(80));
+    }
+    ui.painter().rect_filled(played, 1.5, pal_color);
+    let thumb_x = track.left() + track.width() * scrub.played;
+    let thumb_r = 4.0 + 1.5 * scrub.hover;
+    ui.painter().circle_filled(pos2(thumb_x, track.center().y), thumb_r, pal_color);
+    ui.painter().circle_filled(pos2(thumb_x, track.center().y), thumb_r * 0.45, Color32::WHITE);
+    label(
+        ui,
+        pos2(track_rect.left() - 8.0, scrub_y),
+        Align2::RIGHT_CENTER,
+        &clock(position.min(duration)),
+        sans(11.0),
+        MUTED,
+        46.0,
+    );
+    label(
+        ui,
+        pos2(track_rect.right() + 8.0, scrub_y),
+        Align2::LEFT_CENTER,
+        &clock(duration),
+        sans(11.0),
+        MUTED,
+        46.0,
+    );
+
+    match item {
+        Some(item) => {
+            let art = Rect::from_min_size(pos2(deck.left() + 18.0, mid - BAR_ART / 2.0), Vec2::splat(BAR_ART));
+            artwork(ui, &app.art, app.saved.covers.of(item), art, 6.0);
+            let left = art.right() + 14.0;
+            let center_left = (track_rect.left() - 56.0).min(deck.center().x - 116.0);
+            let width = (center_left - left - 86.0).max(40.0);
+            let title = label(
+                ui,
+                pos2(left, mid - 10.0),
+                Align2::LEFT_CENTER,
+                &item.title,
+                medium(14.0),
+                TEXT,
+                width,
+            );
+            let reach = left + fit(ui, &item.subtitle, sans(12.5), MUTED, width, 1).size().x;
+            let zone = Rect::from_min_max(art.min, pos2(title.right().max(reach), art.bottom()));
+            let open = ui.interact(zone, Id::new("bar-now-playing"), Sense::click());
+            let lift = hover_of(ui, &open);
+            let symbol = if app.expanded { icon::CARET_DOWN } else { icon::CARET_UP };
+            ui.painter().rect_filled(art, 6.0, shade(0.55 * lift));
+            ui.painter()
+                .text(art.center(), Align2::CENTER_CENTER, symbol, glyph(20.0), TEXT.gamma_multiply(lift));
+            describe(&open, "Now playing");
+            if open.clicked() {
+                out.push(Action::Expand(!app.expanded));
+            }
+            let below = pos2(left, mid + 10.0);
+            let artist = byline(ui, out, item, Id::new("bar-artist"), below, sans(12.5), width);
+            let liked = app.saved.liked.iter().any(|liked| liked.video_id == item.video_id);
+            let slot = Rect::from_center_size(pos2(title.right().max(artist.right()) + 26.0, mid), Vec2::splat(34.0));
+            let (font, color, hint) = if liked {
+                (solid(17.0), pal_color, "Remove from Liked songs")
+            } else {
+                (glyph(17.0), MUTED, "Add to Liked songs")
+            };
+            if icon_button(ui, slot, Id::new("bar-like"), icon::HEART, font, color, hint).clicked() {
+                out.push(Action::Like(item.clone()));
+            }
+            let share = Rect::from_center_size(pos2(slot.center().x + 34.0, mid), Vec2::splat(34.0));
+            if icon_button(
+                ui,
+                share,
+                Id::new("bar-share"),
+                icon::SHARE_NETWORK,
+                glyph(16.0),
+                MUTED,
+                "Copy playback URL",
+            )
+            .clicked()
+            {
+                out.push(Action::Share(item.clone()));
+            }
+        }
+        None => {
+            let art = Rect::from_min_size(pos2(deck.left() + 18.0, mid - BAR_ART / 2.0), Vec2::splat(BAR_ART));
+            ui.painter().rect_filled(art, 6.0, veil(0.05));
+            ui.painter()
+                .text(art.center(), Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(22.0), FAINT);
+            label(
+                ui,
+                pos2(art.right() + 14.0, mid),
+                Align2::LEFT_CENTER,
+                "Nothing playing",
+                sans(13.5),
+                FAINT,
+                200.0,
+            );
+        }
+    }
+
+    let center = pos2(deck.center().x, row_y);
+    let active = item.is_some();
+    let play = Rect::from_center_size(center, Vec2::splat(42.0));
+    let toggle = ui.interact(play, Id::new("bar-play"), Sense::click());
+    let lift = hover_of(ui, &toggle);
+    let pressed = if toggle.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    // Thin dark halo keeps the white play button cleanly visible over glass
+    // decks and light artwork bleeding through (light accent themes).
+    ui.painter().circle_filled(center, 21.5 + lift - pressed, Color32::from_black_alpha(70));
+    ui.painter()
+        .circle_filled(center, 20.0 + lift - pressed, if active { TEXT } else { veil(0.14) });
+    if app.player.loading() {
+        egui::Spinner::new()
+            .color(PANEL)
+            .paint_at(ui, Rect::from_center_size(center, Vec2::splat(18.0)));
+    } else {
+        let symbol = if app.playing() { icon::PAUSE } else { icon::PLAY };
+        ui.painter().text(
+            center,
+            Align2::CENTER_CENTER,
+            symbol,
+            solid(19.0),
+            if active { PANEL } else { FAINT },
+        );
+    }
+    let name = if app.playing() { "Pause" } else { "Play" };
+    describe(&toggle, name);
+    if toggle.on_hover_text(name).clicked() {
+        out.push(Action::Toggle);
+    }
+    let around = |offset: f32, size: f32| Rect::from_center_size(center + vec2(offset, 0.0), Vec2::splat(size));
+    let tone = if active { TEXT } else { FAINT };
+    if icon_button(
+        ui,
+        around(-56.0, 36.0),
+        Id::new("bar-previous"),
+        icon::SKIP_BACK,
+        solid(18.0),
+        tone,
+        "Previous",
+    )
+    .clicked()
+    {
+        out.push(Action::Previous);
+    }
+    if icon_button(
+        ui,
+        around(56.0, 36.0),
+        Id::new("bar-next"),
+        icon::SKIP_FORWARD,
+        solid(18.0),
+        tone,
+        "Next",
+    )
+    .clicked()
+    {
+        out.push(Action::Next);
+    }
+    let pal_color = app.saved.theme_palette.color();
+    let shuffle = if app.saved.shuffle { pal_color } else { MUTED };
+    if icon_button(
+        ui,
+        around(-104.0, 34.0),
+        Id::new("bar-shuffle"),
+        icon::SHUFFLE,
+        glyph(17.0),
+        shuffle,
+        "Shuffle",
+    )
+    .clicked()
+    {
+        out.push(Action::ToggleShuffle);
+    }
+    let (symbol, repeat, hint) = match app.saved.repeat {
+        Repeat::Off => (icon::REPEAT, MUTED, "Repeat"),
+        Repeat::All => (icon::REPEAT, pal_color, "Repeat one"),
+        Repeat::One => (icon::REPEAT_ONCE, pal_color, "Stop repeating"),
+    };
+    if icon_button(ui, around(104.0, 34.0), Id::new("bar-repeat"), symbol, glyph(17.0), repeat, hint).clicked() {
+        out.push(Action::CycleRepeat);
+    }
+
+    let mut right = deck.right() - 22.0;
+    let volume = app.saved.volume;
+    let track = Rect::from_min_max(pos2(right - 96.0, mid - 8.0), pos2(right, mid + 8.0));
+    let slider = ui.interact(track, Id::new("bar-volume"), Sense::click_and_drag());
+    point_at(&slider);
+    let grip = ui
+        .ctx()
+        .animate_bool_with_time(slider.id, slider.hovered() || slider.dragged(), HOVER_TIME);
+    if let (true, Some(pointer)) = (
+        slider.dragged() || slider.is_pointer_button_down_on(),
+        slider.interact_pointer_pos(),
+    ) {
+        out.push(Action::Volume((pointer.x - track.left()) / track.width()));
+    }
+    let wheel = ui.input(|input| input.smooth_scroll_delta.y);
+    if slider.hovered() && wheel != 0.0 {
+        out.push(Action::Volume(volume + wheel * 0.002));
+    }
+    let line = Rect::from_center_size(track.center(), vec2(track.width(), 4.0));
+    let level = Rect::from_min_size(line.min, vec2(line.width() * volume, 4.0));
+    ui.painter().rect_filled(line, 2.0, veil(0.14));
+    ui.painter().rect_filled(level, 2.0, TEXT.lerp_to_gamma(pal_color, grip));
+    ui.painter().circle_filled(pos2(level.right(), mid), 6.0 * grip, TEXT);
+    slider.widget_info(|| WidgetInfo::slider(true, volume as f64, "Volume"));
+    right -= 96.0 + 22.0;
+
+    let symbol = if volume == 0.0 {
+        icon::SPEAKER_X
+    } else if volume < 0.5 {
+        icon::SPEAKER_LOW
+    } else {
+        icon::SPEAKER_HIGH
+    };
+    let memory = Id::new("volume-before-mute");
+    if icon_button(
+        ui,
+        Rect::from_center_size(pos2(right, mid), Vec2::splat(34.0)),
+        Id::new("bar-mute"),
+        symbol,
+        glyph(18.0),
+        MUTED,
+        "Mute",
+    )
+    .clicked()
+    {
+        let restored = ui.data(|data| data.get_temp::<f32>(memory)).unwrap_or(0.8);
+        ui.data_mut(|data| data.insert_temp(memory, if volume > 0.0 { volume } else { 0.8 }));
+        out.push(Action::Volume(if volume > 0.0 { 0.0 } else { restored }));
+    }
+    right -= 38.0;
+    let queue = if app.saved.queue_open { pal_color } else { MUTED };
+    if icon_button(
+        ui,
+        Rect::from_center_size(pos2(right, mid), Vec2::splat(34.0)),
+        Id::new("bar-queue"),
+        icon::QUEUE,
+        glyph(18.0),
+        queue,
+        "Queue",
+    )
+    .clicked()
+    {
+        out.push(Action::ToggleQueue);
+    }
+    right -= 38.0;
+    let singing = app.expanded && app.saved.lyrics_open;
+    if icon_button(
+        ui,
+        Rect::from_center_size(pos2(right, mid), Vec2::splat(34.0)),
+        Id::new("bar-lyrics"),
+        icon::SUBTITLES,
+        glyph(18.0),
+        if singing { pal_color } else { MUTED },
+        "Lyrics",
+    )
+    .clicked()
+    {
+        out.push(Action::ShowLyrics(true));
+        out.push(Action::Expand(!singing));
+    }
+    right -= 38.0;
+    let mini_color = if app.saved.mini_mode { pal_color } else { MUTED };
+    if icon_button(
+        ui,
+        Rect::from_center_size(pos2(right, mid), Vec2::splat(34.0)),
+        Id::new("bar-mini-mode"),
+        icon::PICTURE_IN_PICTURE,
+        glyph(18.0),
+        mini_color,
+        "Gaming Mini Mode",
+    )
+    .clicked()
+    {
+        out.push(Action::ToggleMiniMode);
+    }
+    let _ = right;
+    scrub
+}
+
+fn notice(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    let Some(notice) = &app.notice else { return };
+    egui::Area::new(Id::new("notice"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -(BAR_HEIGHT + 22.0)))
+        .interactable(notice.action.is_some())
+        .show(ctx, |ui| {
+            let text = fit(ui, &notice.text, medium(13.5), PANEL, 420.0, 2);
+            let button = notice.action.as_ref().map(|(name, _)| fit(ui, name, bold(13.0), TEXT, 160.0, 1));
+            let button_width = button.as_ref().map_or(0.0, |name| name.size().x + 28.0 + 14.0);
+            let height = (text.size().y + 24.0).max(44.0);
+            let (toast, _) = ui.allocate_exact_size(vec2(20.0 + text.size().x + button_width + 20.0, height), Sense::hover());
+            ui.painter().rect_filled(toast, 22.0, TEXT);
+            ui.painter()
+                .galley(pos2(toast.left() + 20.0, toast.center().y - text.size().y / 2.0), text, PANEL);
+            let (Some(name), Some((hint, action))) = (button, &notice.action) else {
+                return;
+            };
+            let slot = Rect::from_min_max(
+                pos2(toast.right() - 8.0 - name.size().x - 28.0, toast.center().y - 15.0),
+                pos2(toast.right() - 8.0, toast.center().y + 15.0),
+            );
+            let response = ui.interact(slot, Id::new("notice-action"), Sense::click());
+            let hover = hover_of(ui, &response);
+            let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
+            ui.painter().rect_filled(slot, 15.0, PANEL.lerp_to_gamma(accent, hover));
+            let ink = TEXT.lerp_to_gamma(ON_ACCENT, hover);
+            ui.painter()
+                .galley_with_override_text_color(slot.center() - name.size() / 2.0, name, ink);
+            describe(&response, hint);
+            if response.clicked() {
+                out.push(action.clone());
+            }
+        });
+}
+
+fn create_playlist_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
+    if !app.creating_playlist {
+        return;
+    }
+    let pal_color = app.saved.theme_palette.color();
+    let frame = Frame::new()
+        .fill(Color32::from_rgb(20, 22, 28))
+        .stroke(Stroke::new(1.0_f32, veil(0.18)))
+        .corner_radius(16.0)
+        .shadow(Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: shade(0.75),
+        })
+        .inner_margin(Margin::same(24));
+
+    let mut create_name = None;
+    let mut cancel = false;
+
+    egui::Modal::new(Id::new("create-playlist-modal"))
+        .frame(frame)
+        .backdrop_color(shade(0.70))
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            let width = ui.available_width();
+
+            ui.vertical_centered(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+                ui.painter().circle_filled(icon_rect.center(), 26.0, pal_color.gamma_multiply(0.20));
+                ui.painter().circle_stroke(icon_rect.center(), 26.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.5)));
+                ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icon::PLAYLIST, solid(24.0), pal_color);
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("New Playlist").font(bold(17.5)).color(TEXT));
+                ui.add_space(4.0);
+                match app.playlist_add_songs.len() {
+                    0 => paragraph(ui, "Create a custom playlist in your library to organize and play your favorite songs.", sans(12.0), MUTED, 2),
+                    1 => paragraph(ui, &format!("Adding track '{}' to your new playlist.", app.playlist_add_songs[0].title), sans(12.0), MUTED, 2),
+                    n => paragraph(ui, &format!("Saving {} tracks into your new playlist.", n), sans(12.0), MUTED, 2),
+                }
+            });
+
+            ui.add_space(14.0);
+            let te = egui::TextEdit::singleline(&mut app.new_playlist_name)
+                .hint_text("Enter playlist name...")
+                .desired_width(width)
+                .margin(Margin::symmetric(14, 10));
+            let re = ui.add(te);
+            re.request_focus();
+
+            if re.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                create_name = Some(app.new_playlist_name.trim().to_string());
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                cancel = true;
+            }
+
+            ui.add_space(16.0);
+            let can_create = !app.new_playlist_name.trim().is_empty();
+            let btn_w = (width - 12.0) / 2.0;
+            ui.horizontal(|ui| {
+                if ui.add_sized(vec2(btn_w, 36.0), egui::Button::new(RichText::new("Cancel").color(MUTED))).clicked() {
+                    cancel = true;
+                }
+                let create_btn = ui.add_sized(
+                    vec2(btn_w, 36.0),
+                    egui::Button::new(RichText::new("Create Playlist").font(bold(13.0)).color(if can_create { contrast_text_for(pal_color) } else { FAINT }))
+                        .fill(if can_create { pal_color } else { veil(0.06) }),
+                );
+                if create_btn.clicked() && can_create {
+                    create_name = Some(app.new_playlist_name.trim().to_string());
+                }
+            });
+        });
+
+    if let Some(name) = create_name {
+        if !name.is_empty() {
+            out.push(Action::CreatePlaylist(name));
+        } else {
+            out.push(Action::CancelCreatePlaylist);
+        }
+    } else if cancel {
+        out.push(Action::CancelCreatePlaylist);
+    }
+}
+
+pub fn parse_duration_str_to_ms(s: &str) -> Option<u64> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut total_secs: u64 = 0;
+    for part in parts {
+        let n: u64 = part.trim().parse().ok()?;
+        total_secs = total_secs.checked_mul(60)?.checked_add(n)?;
+    }
+    Some(total_secs * 1000)
+}
+
+pub fn draw_mini(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
+    let mut out = Vec::new();
+    let item = app.now_playing();
+    let active = item.is_some();
+    let p_dur = app.player.duration_ms();
+    let duration = if p_dur > 0 {
+        p_dur
+    } else {
+        item.and_then(|it| parse_duration_str_to_ms(&it.duration)).unwrap_or(0)
+    };
+    let pal_color = app.saved.mini_palette.color();
+    let is_locked = app.saved.mini_locked;
+
+    if app.playing() {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if !minimized {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+    }
+
+    ctx.style_mut(|s| {
+        s.visuals.panel_fill = Color32::TRANSPARENT;
+        s.visuals.window_fill = Color32::TRANSPARENT;
+        s.visuals.window_stroke = Stroke::NONE;
+    });
+
+    egui::CentralPanel::default()
+        .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
+        .show(ctx, |ui| {
+            let (mut w, h) = app.saved.mini_variant.size(app.mini_queue_open);
+            let mut is_retracted = false;
+
+            if app.saved.mini_variant == MiniVariant::CapsulePill && app.saved.mini_capsule_retractable {
+                let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                let last_hover_id = Id::new("mini-capsule-last-hover-time");
+                let mut last_hover_time: f64 = ui.data(|d| d.get_temp(last_hover_id)).unwrap_or(0.0);
+                let now = ctx.input(|i| i.time);
+
+                let is_hovered = pointer_pos.map_or(false, |pos| ui.max_rect().expand(8.0).contains(pos));
+                if is_hovered {
+                    last_hover_time = now;
+                    ui.data_mut(|d| d.insert_temp(last_hover_id, last_hover_time));
+                }
+
+                let elapsed = now - last_hover_time;
+                let is_expanded = is_hovered || (elapsed < 5.0 && last_hover_time > 0.0);
+
+                if !is_hovered && elapsed < 5.0 && last_hover_time > 0.0 {
+                    let wait = (5.0 - elapsed).max(0.05);
+                    ctx.request_repaint_after(Duration::from_secs_f64(wait));
+                }
+
+                if !is_expanded {
+                    is_retracted = true;
+                }
+
+                let target_w = if is_retracted { 68.0 } else { 330.0 };
+                let anim_w = ctx.animate_value_with_time(Id::new("mini-capsule-anim-w"), target_w, 0.45);
+                w = anim_w;
+
+                let prev_w: f32 = ui.data(|d| d.get_temp(Id::new("mini-prev-capsule-w"))).unwrap_or(330.0);
+                if (prev_w - anim_w).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(Id::new("mini-prev-capsule-w"), anim_w));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(anim_w, 68.0)));
+                }
+            }
+
+            let card_rect = Rect::from_min_size(ui.max_rect().min, vec2(w, h));
+
+            if app.saved.mini_variant != MiniVariant::CapsulePill {
+                let rounding = match app.saved.mini_variant {
+                    MiniVariant::ClassicHud => 16.0,
+                    _ => 18.0,
+                };
+                let bg_base = app.saved.mini_bg.color(pal_color);
+                let alpha = (app.saved.mini_opacity.clamp(0.05, 1.0) * 255.0) as u8;
+                ui.painter().rect_filled(card_rect, rounding, Color32::from_rgba_unmultiplied(bg_base.r(), bg_base.g(), bg_base.b(), alpha));
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(pal_color.r(), pal_color.g(), pal_color.b(), 160)),
+                    StrokeKind::Inside,
+                );
+
+                if app.saved.mini_grain {
+                    paint_glass_grain(ui.painter(), card_rect, rounding, app.saved.mini_grain_strength);
+                }
+            }
+
+            // Drag area: user can click and drag anywhere on non-interactive top area or disc to move window
+            // Movement is restricted if locked. Uses drag_started to start native drag once without flooding Win32.
+            let drag_rect = if app.saved.mini_variant == MiniVariant::CapsulePill {
+                Rect::from_min_max(card_rect.min, pos2(card_rect.left() + 150.0, card_rect.bottom()))
+            } else {
+                Rect::from_min_max(
+                    card_rect.min,
+                    pos2(card_rect.right() - 60.0, card_rect.top() + 45.0),
+                )
+            };
+            let drag_resp = ui.interact(drag_rect, Id::new("mini-drag"), Sense::drag());
+            if !is_locked && drag_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            match app.saved.mini_variant {
+                MiniVariant::ClassicHud => {
+                    // 1. Top-Right Utilities
+                    let restore_rect = Rect::from_center_size(pos2(card_rect.right() - 18.0, card_rect.top() + 18.0), vec2(24.0, 24.0));
+                    if icon_button(ui, restore_rect, Id::new("mini-restore"), icon::ARROWS_OUT_SIMPLE, glyph(15.0), MUTED, "Restore Normal Mode").clicked() {
+                        out.push(Action::ToggleMiniMode);
+                    }
+
+                    let pin_rect = Rect::from_center_size(pos2(card_rect.right() - 42.0, card_rect.top() + 18.0), vec2(24.0, 24.0));
+                    let pin_tone = if is_locked { pal_color } else { MUTED };
+                    let pin_hint = if is_locked { "Mini Mode Position Locked (Click to unlock)" } else { "Lock Mini Mode Position (Restrict movement)" };
+                    if icon_button(ui, pin_rect, Id::new("mini-pin"), icon::PUSH_PIN, glyph(15.0), pin_tone, pin_hint).clicked() {
+                        out.push(Action::ToggleMiniLock);
+                    }
+
+                    if app.saved.mini_show_queue {
+                        let q_rect = Rect::from_center_size(pos2(card_rect.right() - 66.0, card_rect.top() + 18.0), vec2(24.0, 24.0));
+                        let q_tone = if app.mini_queue_open { pal_color } else { MUTED };
+                        if icon_button(ui, q_rect, Id::new("mini-queue-toggle"), icon::LIST, glyph(15.0), q_tone, "Upcoming Queue").clicked() {
+                            out.push(Action::ToggleMiniQueue);
+                        }
+                    }
+
+                    // 2. Left: Album Art
+                    let art_rect = Rect::from_min_size(pos2(card_rect.left() + 14.0, card_rect.top() + 12.0), vec2(64.0, 64.0));
+                    if let Some(item) = item {
+                        artwork(ui, &app.art, app.saved.covers.of(item), art_rect, 10.0);
+                    } else {
+                        ui.painter().rect_filled(art_rect, 10.0, veil(0.06));
+                        ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(28.0), pal_color);
+                    }
+
+                    // 3. Middle Top: Title, Subtitle
+                    let mid_left = art_rect.right() + 12.0;
+                    let title_w = card_rect.width() - 170.0;
+                    let title_str = item.map_or("AURI Gaming Mode", |it| it.title.as_str());
+                    let sub_str = item.map_or("Ready to play", |it| it.subtitle.as_str());
+                    label(ui, pos2(mid_left, card_rect.top() + 16.0), Align2::LEFT_CENTER, title_str, medium(13.0), TEXT, title_w);
+                    label(ui, pos2(mid_left, card_rect.top() + 30.0), Align2::LEFT_CENTER, sub_str, sans(11.0), MUTED, title_w);
+
+                    // 4. Center Transport Controls (Centered horizontally in card)
+                    let play_center = pos2(card_rect.center().x, card_rect.top() + 52.0);
+                    let play_rect = Rect::from_center_size(play_center, vec2(30.0, 30.0));
+                    let play_resp = ui.interact(play_rect, Id::new("mini-play"), Sense::click());
+                    ui.painter().circle_filled(play_center, 14.0, if active { TEXT } else { veil(0.14) });
+                    let symbol = if app.playing() { icon::PAUSE } else { icon::PLAY };
+                    ui.painter().text(play_center, Align2::CENTER_CENTER, symbol, solid(15.0), if active { PANEL } else { FAINT });
+                    if play_resp.clicked() {
+                        out.push(Action::Toggle);
+                    }
+
+                    let prev_rect = Rect::from_center_size(pos2(play_center.x - 28.0, play_center.y), vec2(24.0, 24.0));
+                    if icon_button(ui, prev_rect, Id::new("mini-prev"), icon::SKIP_BACK, solid(14.0), if active { TEXT } else { FAINT }, "Previous").clicked() {
+                        out.push(Action::Previous);
+                    }
+
+                    let next_rect = Rect::from_center_size(pos2(play_center.x + 28.0, play_center.y), vec2(24.0, 24.0));
+                    if icon_button(ui, next_rect, Id::new("mini-next"), icon::SKIP_FORWARD, solid(14.0), if active { TEXT } else { FAINT }, "Next").clicked() {
+                        out.push(Action::Next);
+                    }
+
+                    if app.saved.mini_show_shuffle_repeat {
+                        let shuf_rect = Rect::from_center_size(pos2(play_center.x - 56.0, play_center.y), vec2(22.0, 22.0));
+                        let shuf_tone = if app.saved.shuffle { pal_color } else { MUTED };
+                        if icon_button(ui, shuf_rect, Id::new("mini-shuffle"), icon::SHUFFLE, glyph(13.0), shuf_tone, "Shuffle").clicked() {
+                            out.push(Action::ToggleShuffle);
+                        }
+
+                        let rep_rect = Rect::from_center_size(pos2(play_center.x + 56.0, play_center.y), vec2(22.0, 22.0));
+                        let rep_tone = if app.saved.repeat != Repeat::Off { pal_color } else { MUTED };
+                        let rep_sym = if app.saved.repeat == Repeat::One { icon::REPEAT_ONCE } else { icon::ARROWS_CLOCKWISE };
+                        if icon_button(ui, rep_rect, Id::new("mini-repeat"), rep_sym, glyph(13.0), rep_tone, "Repeat").clicked() {
+                            out.push(Action::CycleRepeat);
+                        }
+                    }
+
+                    // 5. Vertical Volume Bar (Moved down and left into card)
+                    if app.saved.mini_show_volume {
+                        let vol_rect = Rect::from_min_max(
+                            pos2(card_rect.right() - 24.0, card_rect.top() + 36.0),
+                            pos2(card_rect.right() - 20.0, card_rect.top() + 88.0),
+                        );
+                        let vol_resp = ui.interact(vol_rect.expand(6.0), Id::new("mini-vert-vol"), Sense::click_and_drag());
+                        if let (true, Some(pointer)) = (vol_resp.dragged() || vol_resp.clicked(), vol_resp.interact_pointer_pos()) {
+                            let fraction = ((vol_rect.bottom() - pointer.y) / vol_rect.height()).clamp(0.0, 1.0);
+                            out.push(Action::Volume(fraction));
+                        }
+                        ui.painter().rect_filled(vol_rect, 2.0, veil(0.12));
+                        let fill_h = vol_rect.height() * app.saved.volume;
+                        let vol_fill = Rect::from_min_max(pos2(vol_rect.left(), vol_rect.bottom() - fill_h), vol_rect.max);
+                        ui.painter().rect_filled(vol_fill, 2.0, pal_color);
+                        describe(&vol_resp, &format!("Volume: {:.0}%", app.saved.volume * 100.0));
+                    }
+
+                    // 6. Bottom Song Control Bar (Moved down with thumb knob & timestamps)
+                    let scrub_y = card_rect.top() + 96.0;
+                    let scrub_rect = Rect::from_min_max(
+                        pos2(card_rect.left() + 14.0, scrub_y),
+                        pos2(card_rect.right() - 36.0, scrub_y + 3.5),
+                    );
+                    let scrub_resp = ui.interact(scrub_rect.expand2(vec2(0.0, 8.0)), Id::new("mini-bottom-scrubber"), Sense::click_and_drag());
+                    let fraction_at = |pos: Pos2| ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
+                    let pointed = scrub_resp.interact_pointer_pos().map(fraction_at);
+
+                    let mut pos_ms = if duration > 0 { app.player.position_ms().min(duration) } else { app.player.position_ms() };
+                    if let (true, Some(frac)) = (scrub_resp.dragged() || scrub_resp.is_pointer_button_down_on(), pointed) {
+                        if duration > 0 {
+                            pos_ms = (frac * duration as f32) as u64;
+                        }
+                    }
+                    if let (true, Some(frac)) = (scrub_resp.clicked() || scrub_resp.drag_stopped(), pointed) {
+                        if duration > 0 {
+                            out.push(Action::Seek((frac * duration as f32) as u64));
+                        }
+                    }
+                    let frac = if duration > 0 { (pos_ms as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    ui.painter().rect_filled(scrub_rect, 1.75, veil(0.14));
+                    let fill_rect = Rect::from_min_size(scrub_rect.min, vec2(scrub_rect.width() * frac, 3.5));
+                    ui.painter().rect_filled(fill_rect, 1.75, pal_color);
+                    let thumb_x = scrub_rect.left() + scrub_rect.width() * frac;
+                    ui.painter().circle_filled(pos2(thumb_x, scrub_rect.center().y), 4.5, pal_color);
+                    ui.painter().circle_filled(pos2(thumb_x, scrub_rect.center().y), 2.0, Color32::WHITE);
+
+                    if app.saved.mini_show_clock && duration > 0 {
+                        let dur_text = format!("{} / {}", clock(pos_ms), clock(duration));
+                        ui.painter().text(pos2(card_rect.right() - 40.0, card_rect.top() + 86.0), Align2::RIGHT_CENTER, dur_text, sans(10.0), FAINT);
+                    }
+                }
+                MiniVariant::CapsulePill => {
+                    let disc_center = pos2(card_rect.left() + 34.0, card_rect.top() + 34.0);
+                    let bg_base = app.saved.mini_bg.color(pal_color);
+                    let alpha = (app.saved.mini_opacity.clamp(0.05, 1.0) * 255.0) as u8;
+                    let bg_fill = Color32::from_rgba_unmultiplied(bg_base.r(), bg_base.g(), bg_base.b(), alpha);
+                    let pal_stroke = Color32::from_rgba_unmultiplied(pal_color.r(), pal_color.g(), pal_color.b(), 180);
+
+                    // 1. Right Pill Body (height 48px, rounded 24px) extending from circle center to anim_w
+                    if w > 74.0 {
+                        let pill_rect = Rect::from_min_max(
+                            pos2(disc_center.x, disc_center.y - 24.0),
+                            pos2(card_rect.left() + w, disc_center.y + 24.0),
+                        );
+                        let rounding = eframe::egui::CornerRadius { nw: 0, ne: 24, se: 24, sw: 0 };
+                        ui.painter().rect_filled(pill_rect, rounding, bg_fill);
+                        ui.painter().rect_stroke(pill_rect, rounding, Stroke::new(1.0_f32, pal_stroke), StrokeKind::Inside);
+                        if app.saved.mini_grain {
+                            paint_glass_grain(ui.painter(), pill_rect, 24.0, app.saved.mini_grain_strength);
+                        }
+                    }
+
+                    // 2. Vinyl circular disc on left (diameter 66px, radius 33px)
+                    ui.painter().circle_filled(disc_center, 33.0, bg_fill);
+                    ui.painter().circle_stroke(disc_center, 33.0, Stroke::new(1.0_f32, pal_stroke));
+
+                    // 3. Spinning vinyl album art inside disc (radius 24px) - always spins while playing
+                    let angle = if app.playing() {
+                        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+                        if !minimized {
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                        }
+                        (ctx.input(|i| i.time) * 1.5) as f32
+                    } else {
+                        0.0
+                    };
+                    let cover = item.map_or("", |it| app.saved.covers.of(it));
+                    rotating_circular_artwork(ui, &app.art, cover, disc_center, 24.0, angle, pal_color);
+
+                    if w > 160.0 {
+                        // Title & Artist beside the disc
+                        let title_x = card_rect.left() + 74.0;
+                        let title_str = item.map_or("AURI", |it| it.title.as_str());
+                        let sub_str = item.map_or("Ready", |it| it.subtitle.as_str());
+                        label(ui, pos2(title_x, disc_center.y - 8.0), Align2::LEFT_CENTER, title_str, medium(12.0), TEXT, 70.0);
+                        label(ui, pos2(title_x, disc_center.y + 8.0), Align2::LEFT_CENTER, sub_str, sans(10.0), MUTED, 70.0);
+
+                        // Centered 3 Transport Buttons
+                        let play_center = pos2(card_rect.left() + 185.0, disc_center.y);
+                        let play_rect = Rect::from_center_size(play_center, vec2(28.0, 28.0));
+                        let play_resp = ui.interact(play_rect, Id::new("pill-play"), Sense::click());
+
+                        ui.painter().circle_filled(play_center, 13.0, if active { TEXT } else { veil(0.14) });
+                        let symbol = if app.playing() { icon::PAUSE } else { icon::PLAY };
+                        ui.painter().text(play_center, Align2::CENTER_CENTER, symbol, solid(14.0), if active { PANEL } else { FAINT });
+                        if play_resp.clicked() {
+                            out.push(Action::Toggle);
+                        }
+
+                        let prev_rect = Rect::from_center_size(pos2(play_center.x - 26.0, play_center.y), vec2(22.0, 22.0));
+                        if icon_button(ui, prev_rect, Id::new("pill-prev"), icon::SKIP_BACK, solid(13.0), if active { TEXT } else { FAINT }, "Previous").clicked() {
+                            out.push(Action::Previous);
+                        }
+
+                        let next_rect = Rect::from_center_size(pos2(play_center.x + 26.0, play_center.y), vec2(22.0, 22.0));
+                        if icon_button(ui, next_rect, Id::new("pill-next"), icon::SKIP_FORWARD, solid(13.0), if active { TEXT } else { FAINT }, "Next").clicked() {
+                            out.push(Action::Next);
+                        }
+
+                        // Volume Button
+                        let vol_btn_rect = Rect::from_center_size(pos2(play_center.x + 52.0, play_center.y), vec2(22.0, 22.0));
+                        let vol_resp = icon_button(
+                            ui,
+                            vol_btn_rect,
+                            Id::new("pill-vol-btn"),
+                            icon::SPEAKER_HIGH,
+                            glyph(14.0),
+                            if app.saved.volume > 0.0 { pal_color } else { MUTED },
+                            &format!("Volume: {:.0}%", app.saved.volume * 100.0),
+                        );
+                        if vol_resp.clicked() {
+                            let next_vol = if app.saved.volume >= 0.99 { 0.35 } else if app.saved.volume >= 0.65 { 1.0 } else { 0.70 };
+                            out.push(Action::Volume(next_vol));
+                        }
+                        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+                        if vol_resp.hovered() && scroll.abs() > 0.1 {
+                            let delta = if scroll > 0.0 { 0.05 } else { -0.05 };
+                            out.push(Action::Volume((app.saved.volume + delta).clamp(0.0, 1.0)));
+                        }
+
+                        // Lock Pin & Restore
+                        let pin_rect = Rect::from_center_size(pos2(card_rect.left() + w - 40.0, disc_center.y), vec2(22.0, 22.0));
+                        let pin_tone = if is_locked { pal_color } else { MUTED };
+                        let pin_hint = if is_locked { "Mini Mode Position Locked" } else { "Lock Mini Mode Position" };
+                        if icon_button(ui, pin_rect, Id::new("pill-pin"), icon::PUSH_PIN, glyph(13.0), pin_tone, pin_hint).clicked() {
+                            out.push(Action::ToggleMiniLock);
+                        }
+
+                        let restore_rect = Rect::from_center_size(pos2(card_rect.left() + w - 18.0, disc_center.y), vec2(22.0, 22.0));
+                        if icon_button(ui, restore_rect, Id::new("pill-restore"), icon::ARROWS_OUT_SIMPLE, glyph(13.0), MUTED, "Restore Normal Mode").clicked() {
+                            out.push(Action::ToggleMiniMode);
+                        }
+                    }
+                }
+                MiniVariant::StudioCard => {
+                    // 1. Top Right: Utilities (Queue, Pin, Restore)
+                    let restore_rect = Rect::from_center_size(pos2(card_rect.right() - 18.0, card_rect.top() + 20.0), vec2(22.0, 22.0));
+                    if icon_button(ui, restore_rect, Id::new("studio-restore"), icon::ARROWS_OUT_SIMPLE, glyph(14.0), MUTED, "Restore Normal Mode").clicked() {
+                        out.push(Action::ToggleMiniMode);
+                    }
+
+                    let pin_rect = Rect::from_center_size(pos2(card_rect.right() - 42.0, card_rect.top() + 20.0), vec2(22.0, 22.0));
+                    let pin_tone = if is_locked { pal_color } else { MUTED };
+                    let pin_hint = if is_locked { "Mini Mode Position Locked (Click to unlock)" } else { "Lock Mini Mode Position (Restrict movement)" };
+                    if icon_button(ui, pin_rect, Id::new("studio-pin"), icon::PUSH_PIN, glyph(14.0), pin_tone, pin_hint).clicked() {
+                        out.push(Action::ToggleMiniLock);
+                    }
+
+                    if app.saved.mini_show_queue {
+                        let q_rect = Rect::from_center_size(pos2(card_rect.right() - 66.0, card_rect.top() + 20.0), vec2(22.0, 22.0));
+                        let q_tone = if app.mini_queue_open { pal_color } else { MUTED };
+                        if icon_button(ui, q_rect, Id::new("studio-queue"), icon::LIST, glyph(14.0), q_tone, "Upcoming Queue").clicked() {
+                            out.push(Action::ToggleMiniQueue);
+                        }
+                    }
+
+                    // 2. Top: Song Title and Artist above the image
+                    let title_w = card_rect.width() - 100.0;
+                    let title_str = item.map_or("AURI Studio", |it| it.title.as_str());
+                    let sub_str = item.map_or("Ready to play", |it| it.subtitle.as_str());
+                    label(ui, pos2(card_rect.left() + 18.0, card_rect.top() + 14.0), Align2::LEFT_CENTER, title_str, bold(13.5), TEXT, title_w);
+                    label(ui, pos2(card_rect.left() + 18.0, card_rect.top() + 30.0), Align2::LEFT_CENTER, sub_str, sans(11.0), MUTED, title_w);
+
+                    // 3. Large Square Artwork in upper-middle of vertical card
+                    let art_rect = Rect::from_center_size(pos2(card_rect.center().x, card_rect.top() + 165.0), vec2(230.0, 230.0));
+                    if let Some(item) = item {
+                        artwork(ui, &app.art, app.saved.covers.of(item), art_rect, 14.0);
+                    } else {
+                        ui.painter().rect_filled(art_rect, 14.0, veil(0.06));
+                        ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(48.0), pal_color);
+                    }
+
+                    // 4. Beneath Image: 3 Controls with Shuffle on Left & Repeat on Right
+                    let play_y = card_rect.top() + 308.0;
+                    let play_center = pos2(card_rect.center().x, play_y);
+                    let play_rect = Rect::from_center_size(play_center, vec2(32.0, 32.0));
+                    let play_resp = ui.interact(play_rect, Id::new("studio-play"), Sense::click());
+                    ui.painter().circle_filled(play_center, 15.0, if active { TEXT } else { veil(0.14) });
+                    let symbol = if app.playing() { icon::PAUSE } else { icon::PLAY };
+                    ui.painter().text(play_center, Align2::CENTER_CENTER, symbol, solid(16.0), if active { PANEL } else { FAINT });
+                    if play_resp.clicked() {
+                        out.push(Action::Toggle);
+                    }
+
+                    let prev_rect = Rect::from_center_size(pos2(play_center.x - 36.0, play_y), vec2(24.0, 24.0));
+                    if icon_button(ui, prev_rect, Id::new("studio-prev"), icon::SKIP_BACK, solid(14.0), if active { TEXT } else { FAINT }, "Previous").clicked() {
+                        out.push(Action::Previous);
+                    }
+
+                    let next_rect = Rect::from_center_size(pos2(play_center.x + 36.0, play_y), vec2(24.0, 24.0));
+                    if icon_button(ui, next_rect, Id::new("studio-next"), icon::SKIP_FORWARD, solid(14.0), if active { TEXT } else { FAINT }, "Next").clicked() {
+                        out.push(Action::Next);
+                    }
+
+                    let shuf_rect = Rect::from_center_size(pos2(play_center.x - 72.0, play_y), vec2(22.0, 22.0));
+                    let shuf_tone = if app.saved.shuffle { pal_color } else { MUTED };
+                    if icon_button(ui, shuf_rect, Id::new("studio-shuf"), icon::SHUFFLE, glyph(13.0), shuf_tone, "Shuffle").clicked() {
+                        out.push(Action::ToggleShuffle);
+                    }
+
+                    let rep_rect = Rect::from_center_size(pos2(play_center.x + 72.0, play_y), vec2(22.0, 22.0));
+                    let rep_tone = if app.saved.repeat != Repeat::Off { pal_color } else { MUTED };
+                    let rep_sym = if app.saved.repeat == Repeat::One { icon::REPEAT_ONCE } else { icon::ARROWS_CLOCKWISE };
+                    if icon_button(ui, rep_rect, Id::new("studio-rep"), rep_sym, glyph(13.0), rep_tone, "Repeat").clicked() {
+                        out.push(Action::CycleRepeat);
+                    }
+
+                    // 5. Scrubber Line under controls
+                    let scrub_y = card_rect.top() + 342.0;
+                    let scrub_rect = Rect::from_min_max(
+                        pos2(card_rect.left() + 20.0, scrub_y),
+                        pos2(card_rect.right() - 20.0, scrub_y + 3.5),
+                    );
+                    let scrub_resp = ui.interact(scrub_rect.expand2(vec2(0.0, 8.0)), Id::new("studio-scrub"), Sense::click_and_drag());
+                    let fraction_at = |pos: Pos2| ((pos.x - scrub_rect.left()) / scrub_rect.width()).clamp(0.0, 1.0);
+                    let pointed = scrub_resp.interact_pointer_pos().map(fraction_at);
+
+                    let mut pos_ms = if duration > 0 { app.player.position_ms().min(duration) } else { app.player.position_ms() };
+                    if let (true, Some(frac)) = (scrub_resp.dragged() || scrub_resp.is_pointer_button_down_on(), pointed) {
+                        if duration > 0 {
+                            pos_ms = (frac * duration as f32) as u64;
+                        }
+                    }
+                    if let (true, Some(frac)) = (scrub_resp.clicked() || scrub_resp.drag_stopped(), pointed) {
+                        if duration > 0 {
+                            out.push(Action::Seek((frac * duration as f32) as u64));
+                        }
+                    }
+                    let frac = if duration > 0 { (pos_ms as f32 / duration as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    ui.painter().rect_filled(scrub_rect, 1.75, veil(0.14));
+                    let fill_rect = Rect::from_min_size(scrub_rect.min, vec2(scrub_rect.width() * frac, 3.5));
+                    ui.painter().rect_filled(fill_rect, 1.75, pal_color);
+                    let thumb_x = scrub_rect.left() + scrub_rect.width() * frac;
+                    ui.painter().circle_filled(pos2(thumb_x, scrub_rect.center().y), 4.5, pal_color);
+                    ui.painter().circle_filled(pos2(thumb_x, scrub_rect.center().y), 2.0, Color32::WHITE);
+
+                    // 6. Bottom Row: Timestamps on left, Volume with Speaker Icon on bottom right
+                    let bot_y = card_rect.top() + 366.0;
+                    if duration > 0 {
+                        let dur_text = format!("{} / {}", clock(pos_ms), clock(duration));
+                        ui.painter().text(pos2(card_rect.left() + 20.0, bot_y), Align2::LEFT_CENTER, dur_text, sans(10.5), FAINT);
+                    }
+
+                    // Speaker icon
+                    ui.painter().text(pos2(card_rect.right() - 88.0, bot_y), Align2::CENTER_CENTER, icon::SPEAKER_HIGH, glyph(13.0), MUTED);
+                    let v_line = Rect::from_min_max(pos2(card_rect.right() - 76.0, bot_y - 2.0), pos2(card_rect.right() - 20.0, bot_y + 2.0));
+                    let v_resp = ui.interact(v_line.expand(5.0), Id::new("studio-vol"), Sense::click_and_drag());
+                    if let (true, Some(pointer)) = (v_resp.dragged() || v_resp.clicked(), v_resp.interact_pointer_pos()) {
+                        let fraction = ((pointer.x - v_line.left()) / v_line.width()).clamp(0.0, 1.0);
+                        out.push(Action::Volume(fraction));
+                    }
+                    ui.painter().rect_filled(v_line, 2.0, veil(0.14));
+                    let v_fill = Rect::from_min_size(v_line.min, vec2(v_line.width() * app.saved.volume, 4.0));
+                    ui.painter().rect_filled(v_fill, 2.0, pal_color);
+                    let v_thumb_x = v_line.left() + v_line.width() * app.saved.volume;
+                    ui.painter().circle_filled(pos2(v_thumb_x, v_line.center().y), 4.0, pal_color);
+                    describe(&v_resp, &format!("Volume: {:.0}%", app.saved.volume * 100.0));
+                }
+            }
+
+            // Expandable Mini-Queue Drawer (for ClassicHud and StudioCard)
+            if app.mini_queue_open {
+                let q_top = match app.saved.mini_variant {
+                    MiniVariant::ClassicHud => Some(card_rect.top() + 104.0),
+                    MiniVariant::StudioCard => Some(card_rect.top() + 388.0),
+                    _ => None,
+                };
+                if let Some(top_y) = q_top {
+                    ui.painter().hline(card_rect.x_range().shrink(12.0), top_y, Stroke::new(1.0_f32, veil(0.08)));
+                    let q_content_top = top_y + 4.0;
+                    ui.painter().text(pos2(card_rect.left() + 16.0, q_content_top + 10.0), Align2::LEFT_CENTER, "UPCOMING QUEUE", bold(10.0), pal_color);
+                    let start = app.saved.current.map_or(0, |c| c + 1);
+                    let upcoming: Vec<(usize, &Item)> = app.saved.queue.iter().enumerate().skip(start).take(3).collect();
+                    if upcoming.is_empty() {
+                        label(ui, pos2(card_rect.center().x, q_content_top + 45.0), Align2::CENTER_CENTER, "No more songs in queue", sans(11.5), FAINT, card_rect.width() - 40.0);
+                    } else {
+                        for (rel_i, &(idx, song)) in upcoming.iter().enumerate() {
+                            let row_y = q_content_top + 22.0 + rel_i as f32 * 40.0;
+                            let row_rect = Rect::from_min_size(pos2(card_rect.left() + 10.0, row_y), vec2(card_rect.width() - 20.0, 36.0));
+                            let resp = ui.interact(row_rect, Id::new(("mini-q-row", idx)), Sense::click());
+                            let hover = hover_of(ui, &resp);
+                            if hover > 0.0 {
+                                ui.painter().rect_filled(row_rect, 6.0, veil(0.06 * hover));
+                            }
+                            // Thumbnail
+                            let thumb_rect = Rect::from_min_size(pos2(row_rect.left() + 6.0, row_rect.center().y - 14.0), vec2(28.0, 28.0));
+                            artwork(ui, &app.art, app.saved.covers.of(song), thumb_rect, 4.0);
+                            // Song Title & Artist
+                            label(ui, pos2(row_rect.left() + 40.0, row_rect.center().y - 7.0), Align2::LEFT_CENTER, &song.title, medium(12.0), TEXT, row_rect.width() - 50.0);
+                            label(ui, pos2(row_rect.left() + 40.0, row_rect.center().y + 8.0), Align2::LEFT_CENTER, &song.subtitle, sans(10.0), MUTED, row_rect.width() - 50.0);
+                            if resp.clicked() {
+                                out.push(Action::Jump(idx));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    out
+}
+
+fn format_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{:02}:{:02}", mins, secs)
+}
+
+
+
+
+fn render_hud_queue_drawer(ui: &mut Ui, app: &App, actions: &mut Vec<Action>, rect: Rect, div_y: f32, is_preview: bool, accent: Color32) {
+    if rect.bottom() <= div_y + 30.0 {
+        return;
+    }
+    let font_scale = app.saved.game_hud_font_scale.clamp(0.80, 1.50);
+    let fs = |pt: f32| pt * font_scale;
+    ui.painter().hline(rect.x_range().shrink(10.0), div_y, Stroke::new(1.0_f32, veil(0.12)));
+
+    let q_head_y = div_y + 14.0;
+    ui.painter().text(pos2(rect.left() + 12.0, q_head_y), Align2::LEFT_CENTER, "UPCOMING QUEUE", bold(fs(10.0)), accent);
+
+    let upcoming_start = app.saved.current.map_or(0, |c| c + 1);
+    let upcoming_count = app.saved.queue.len().saturating_sub(upcoming_start);
+    ui.painter().text(pos2(rect.left() + 116.0, q_head_y), Align2::LEFT_CENTER, &format!("({} tracks)", upcoming_count), sans(fs(9.5)), MUTED);
+
+    // Header Action: Clear Upcoming Queue (2-step confirm)
+    let clr_r = Rect::from_center_size(pos2(rect.right() - 18.0, q_head_y), Vec2::splat(20.0));
+    let clr_id = if is_preview { Id::new("game-hud-clr-prev") } else { Id::new("game-hud-clr") };
+    let clr_confirm_id = Id::new("game-hud-clr-confirm");
+    let clr_armed = !is_preview && is_confirm_armed(ui, clr_confirm_id);
+    let clr_resp = ui.interact(clr_r, clr_id, if is_preview { Sense::hover() } else { Sense::click() });
+    let clr_hov = hover_of(ui, &clr_resp);
+    if clr_armed {
+        let bg = Color32::from_rgb(239, 68, 68).lerp_to_gamma(Color32::from_rgb(248, 113, 113), clr_hov);
+        ui.painter().circle_filled(clr_r.center(), 10.0, bg);
+        ui.painter().text(clr_r.center(), Align2::CENTER_CENTER, icon::CHECK, glyph(fs(11.0)), Color32::WHITE);
+    } else {
+        ui.painter().circle_filled(clr_r.center(), 10.0, veil(0.08 * clr_hov));
+        ui.painter().text(clr_r.center(), Align2::CENTER_CENTER, icon::TRASH, glyph(fs(12.0)), if clr_hov > 0.1 { Color32::from_rgb(239, 68, 68) } else { MUTED });
+    }
+    describe(
+        &clr_resp,
+        if is_preview {
+            "Clear upcoming tracks (Preview)"
+        } else if clr_armed {
+            "Click again to confirm clearing upcoming tracks"
+        } else {
+            "Clear upcoming tracks"
+        },
+    );
+    if !is_preview && confirm_step_clicked(ui, clr_confirm_id, &clr_resp, clr_armed) {
+        actions.push(Action::ClearUpcomingQueue);
+    }
+
+    // Header Action: Shuffle Upcoming Queue
+    let shuf_r = Rect::from_center_size(pos2(rect.right() - 42.0, q_head_y), Vec2::splat(20.0));
+    let shuf_id = if is_preview { Id::new("game-hud-shuf-prev") } else { Id::new("game-hud-shuf") };
+    let shuf_resp = ui.interact(shuf_r, shuf_id, if is_preview { Sense::hover() } else { Sense::click() });
+    let shuf_hov = hover_of(ui, &shuf_resp);
+    let is_shuf = app.saved.shuffle;
+    ui.painter().circle_filled(shuf_r.center(), 10.0, if is_shuf { accent.gamma_multiply(0.20) } else { veil(0.08 * shuf_hov) });
+    ui.painter().text(shuf_r.center(), Align2::CENTER_CENTER, icon::SHUFFLE, glyph(fs(12.0)), if is_shuf || shuf_hov > 0.1 { accent } else { MUTED });
+    describe(&shuf_resp, if is_preview { "Shuffle upcoming tracks (Preview)" } else if is_shuf { "Shuffle active" } else { "Shuffle upcoming tracks" });
+    if !is_preview && shuf_resp.clicked() {
+        actions.push(Action::ToggleShuffle);
+    }
+
+    // Scrollable Queue List
+    let list_rect = Rect::from_min_max(pos2(rect.left() + 6.0, div_y + 26.0), pos2(rect.right() - 6.0, rect.bottom() - 6.0));
+    let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect));
+    egui::ScrollArea::vertical()
+        .id_salt(if is_preview { "game-hud-q-scroll-prev" } else { "game-hud-q-scroll" })
+        .auto_shrink(false)
+        .show(&mut list_ui, |ui| {
+            ui.set_width(ui.available_width());
+            let total = app.saved.queue.len();
+            if total == 0 || upcoming_start >= total {
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Queue is empty").font(medium(fs(11.0))).color(MUTED));
+                    ui.label(RichText::new("No upcoming tracks lined up").font(sans(fs(9.5))).color(FAINT));
+                });
+            } else {
+                for idx in upcoming_start..total {
+                    let song = &app.saved.queue[idx];
+                    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), if is_preview { Sense::hover() } else { Sense::click() });
+                    let hov = hover_of(ui, &row_resp);
+                    if hov > 0.0 {
+                        ui.painter().rect_filled(row_rect, 5.0, veil(0.06 * hov));
+                    }
+
+                    // Artwork thumbnail
+                    let thumb_r = Rect::from_center_size(pos2(row_rect.left() + 16.0, row_rect.center().y), Vec2::splat(22.0));
+                    artwork(ui, &app.art, app.saved.covers.of(song), thumb_r, 4.0);
+
+                    // Song title & artist
+                    let title_left = thumb_r.right() + 8.0;
+                    let text_w = row_rect.width() - 84.0;
+                    label(ui, pos2(title_left, row_rect.center().y - 6.0), Align2::LEFT_CENTER, &song.title, medium(fs(11.0)), TEXT, text_w);
+                    label(ui, pos2(title_left, row_rect.center().y + 6.0), Align2::LEFT_CENTER, &song.subtitle, sans(fs(9.0)), MUTED, text_w);
+
+                    // Remove button [X]
+                    let rm_r = Rect::from_center_size(pos2(row_rect.right() - 14.0, row_rect.center().y), Vec2::splat(18.0));
+                    let rm_id = if is_preview { Id::new(("game-hud-rm-prev", idx)) } else { Id::new(("game-hud-rm", idx)) };
+                    let rm_resp = ui.interact(rm_r, rm_id, if is_preview { Sense::hover() } else { Sense::click() });
+                    let rm_hov = hover_of(ui, &rm_resp);
+                    ui.painter().circle_filled(rm_r.center(), 9.0, veil(0.08 * rm_hov));
+                    ui.painter().text(rm_r.center(), Align2::CENTER_CENTER, icon::X, glyph(fs(10.0)), if rm_hov > 0.1 { Color32::from_rgb(239, 68, 68) } else { MUTED.gamma_multiply(0.7) });
+                    describe(&rm_resp, if is_preview { "Remove track (Preview)" } else { "Remove track from queue" });
+                    if !is_preview && rm_resp.clicked() {
+                        actions.push(Action::Remove(idx));
+                    }
+
+                    // Jump to song on row click
+                    if !is_preview && row_resp.clicked() && !rm_resp.clicked() {
+                        actions.push(Action::Jump(idx));
+                    }
+                }
+            }
+        });
+}
+
+pub fn render_quick_hud_card(ui: &mut Ui, app: &App, actions: &mut Vec<Action>, rect: Rect, is_preview: bool) {
+    let font_scale = app.saved.game_hud_font_scale.clamp(0.80, 1.50);
+    let fs = |pt: f32| pt * font_scale;
+    let accent = app.saved.theme_palette.color();
+    let opacity = app.saved.game_hud_opacity.clamp(0.20, 1.0);
+    let bg_color = app.saved.game_hud_background.color(accent).gamma_multiply(opacity);
+    let variant = app.saved.game_hud_variant;
+    let radius = match variant {
+        GameHudVariant::CompactPill => 29.0_f32.min(app.saved.game_hud_corner_radius),
+        GameHudVariant::MiniTicker => 22.0_f32.min(app.saved.game_hud_corner_radius),
+        _ => app.saved.game_hud_corner_radius,
+    };
+
+    // Draw background & border
+    match variant {
+        GameHudVariant::GlassmorphismHud => {
+            ui.painter().rect_filled(rect, radius, veil(0.12 * opacity));
+            paint_glass_grain(ui.painter(), rect, radius, 0.22);
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, Color32::from_white_alpha(45)), StrokeKind::Inside);
+        }
+        GameHudVariant::CyberpunkBevel => {
+            let neon_cyan = Color32::from_rgb(0, 240, 255);
+            ui.painter().rect_filled(rect, radius.min(8.0), bg_color);
+            ui.painter().rect_stroke(rect, radius.min(8.0), Stroke::new(1.5_f32, neon_cyan.gamma_multiply(0.75)), StrokeKind::Inside);
+        }
+        _ => {
+            ui.painter().rect_filled(rect, radius, bg_color);
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, accent.gamma_multiply(0.35)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    // Drag handle across the top / body
+    let drag_h: f32 = match variant {
+        GameHudVariant::CompactPill => 58.0,
+        GameHudVariant::MiniTicker => 44.0,
+        _ => 30.0,
+    };
+    let drag_rect = Rect::from_min_size(rect.min, vec2(rect.width(), drag_h.min(rect.height())));
+    let drag_id = if is_preview { Id::new("game-hud-drag-prev") } else { Id::new("game-hud-drag-top") };
+    let drag_resp = ui.interact(drag_rect, drag_id, if is_preview { Sense::hover() } else { Sense::drag() });
+    if !is_preview {
+        if drag_resp.dragged() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag_resp.drag_stopped() {
+            if let Some(outer) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                actions.push(Action::SaveGameHudCustomPos(outer.min.x, outer.min.y));
+            }
+        }
+    }
+
+    let item = app.saved.current.and_then(|c| app.saved.queue.get(c)).cloned();
+    let is_playing = app.playing();
+    let dur_ms = app.player.duration_ms();
+    let pos_ms = app.player.position_ms();
+
+    match variant {
+        GameHudVariant::CompactPill => {
+            // Left: Album Art
+            let mut left_x = rect.left() + 8.0;
+            if app.saved.game_hud_show_art {
+                let art_rect = Rect::from_min_size(pos2(left_x, rect.top() + 8.0), vec2(42.0, 42.0));
+                if let Some(ref it) = item {
+                    artwork(ui, &app.art, app.saved.covers.of(it), art_rect, 6.0);
+                } else {
+                    ui.painter().rect_filled(art_rect, 6.0, veil(0.08));
+                    ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::MUSIC_NOTE, glyph(fs(18.0)), accent);
+                }
+                left_x += 48.0;
+            }
+
+            // Right: Transport & Action Buttons
+            let mid_y = rect.top() + 29.0;
+            let mut right_x = rect.right() - 8.0;
+
+            // Close button
+            let close_r = Rect::from_center_size(pos2(right_x - 10.0, mid_y), Vec2::splat(22.0));
+            let close_id = if is_preview { Id::new("cp-close-prev") } else { Id::new("cp-close") };
+            let c_resp = ui.interact(close_r, close_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let c_hov = hover_of(ui, &c_resp);
+            ui.painter().circle_filled(close_r.center(), 11.0, veil(0.08 * c_hov));
+            ui.painter().text(close_r.center(), Align2::CENTER_CENTER, icon::X, glyph(fs(12.0)), if c_hov > 0.1 { TEXT } else { MUTED });
+            describe(&c_resp, if is_preview { "Hide HUD (Preview)" } else { "Hide HUD" });
+            if !is_preview && c_resp.clicked() {
+                actions.push(Action::ToggleGameOverlay);
+            }
+            right_x -= 24.0;
+
+            // Queue toggle button
+            let q_r = Rect::from_center_size(pos2(right_x - 10.0, mid_y), Vec2::splat(22.0));
+            let q_id = if is_preview { Id::new("cp-queue-prev") } else { Id::new("cp-queue") };
+            let q_resp = ui.interact(q_r, q_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let q_hov = hover_of(ui, &q_resp);
+            let q_open = app.game_hud_queue_open;
+            ui.painter().circle_filled(q_r.center(), 11.0, if q_open { accent.gamma_multiply(0.25) } else { veil(0.08 * q_hov) });
+            ui.painter().text(q_r.center(), Align2::CENTER_CENTER, icon::QUEUE, glyph(fs(12.0)), if q_open || q_hov > 0.1 { accent } else { MUTED });
+            describe(&q_resp, if is_preview { "Queue (Preview)" } else if q_open { "Hide Queue" } else { "Upcoming Queue" });
+            if !is_preview && q_resp.clicked() {
+                actions.push(Action::ToggleGameHudQueue);
+            }
+            right_x -= 24.0;
+
+            // Next button
+            let next_r = Rect::from_center_size(pos2(right_x - 10.0, mid_y), Vec2::splat(22.0));
+            let next_id = if is_preview { Id::new("cp-next-prev") } else { Id::new("cp-next") };
+            let n_resp = ui.interact(next_r, next_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let n_hov = hover_of(ui, &n_resp);
+            ui.painter().circle_filled(next_r.center(), 11.0, veil(0.08 * n_hov));
+            ui.painter().text(next_r.center(), Align2::CENTER_CENTER, icon::SKIP_FORWARD, solid(fs(13.0)), TEXT);
+            describe(&n_resp, if is_preview { "Next track (Preview)" } else { "Next track" });
+            if !is_preview && n_resp.clicked() {
+                actions.push(Action::Next);
+            }
+            right_x -= 24.0;
+
+            // Play / Pause button
+            let play_r = Rect::from_center_size(pos2(right_x - 12.0, mid_y), Vec2::splat(26.0));
+            let play_id = if is_preview { Id::new("cp-play-prev") } else { Id::new("cp-play") };
+            let p_resp = ui.interact(play_r, play_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let p_hov = hover_of(ui, &p_resp);
+            ui.painter().circle_filled(play_r.center(), 13.0, accent.lerp_to_gamma(Color32::WHITE, 0.15 * p_hov));
+            let p_sym = if is_playing { icon::PAUSE } else { icon::PLAY };
+            ui.painter().text(play_r.center(), Align2::CENTER_CENTER, p_sym, solid(fs(13.0)), contrast_text_for(accent));
+            describe(&p_resp, if is_preview { "Play/Pause (Preview)" } else if is_playing { "Pause" } else { "Play" });
+            if !is_preview && p_resp.clicked() {
+                actions.push(Action::Toggle);
+            }
+            right_x -= 28.0;
+
+            // Prev button
+            let prev_r = Rect::from_center_size(pos2(right_x - 10.0, mid_y), Vec2::splat(22.0));
+            let prev_id = if is_preview { Id::new("cp-prev-prev") } else { Id::new("cp-prev") };
+            let pr_resp = ui.interact(prev_r, prev_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let pr_hov = hover_of(ui, &pr_resp);
+            ui.painter().circle_filled(prev_r.center(), 11.0, veil(0.08 * pr_hov));
+            ui.painter().text(prev_r.center(), Align2::CENTER_CENTER, icon::SKIP_BACK, solid(fs(13.0)), TEXT);
+            describe(&pr_resp, if is_preview { "Previous track (Preview)" } else { "Previous track" });
+            if !is_preview && pr_resp.clicked() {
+                actions.push(Action::Previous);
+            }
+            right_x -= 22.0;
+
+            // Center Track Info
+            let text_avail = (right_x - left_x - 8.0).max(40.0);
+            if let Some(ref it) = item {
+                label(ui, pos2(left_x, rect.top() + 19.0), Align2::LEFT_CENTER, &it.title, bold(fs(11.5)), TEXT, text_avail);
+                label(ui, pos2(left_x, rect.top() + 37.0), Align2::LEFT_CENTER, &it.subtitle, sans(fs(9.5)), MUTED, text_avail);
+            } else {
+                label(ui, pos2(left_x, mid_y), Align2::LEFT_CENTER, "No track playing", medium(fs(11.5)), MUTED, text_avail);
+            }
+
+            // Scrubber line if enabled
+            if app.saved.game_hud_show_scrubber {
+                let scrob_left = left_x;
+                let scrob_right = (right_x - 4.0).max(left_x + 30.0);
+                let scrob_y = rect.top() + 52.0;
+                let frac = if dur_ms > 0 { (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.painter().hline(scrob_left..=scrob_right, scrob_y, Stroke::new(2.0_f32, veil(0.15)));
+                let fill_x = scrob_left + (scrob_right - scrob_left) * frac;
+                ui.painter().hline(scrob_left..=fill_x, scrob_y, Stroke::new(2.0_f32, accent));
+            }
+
+            // Queue Drawer
+            if app.game_hud_queue_open {
+                render_hud_queue_drawer(ui, app, actions, rect, rect.top() + 58.0, is_preview, accent);
+            }
+        }
+
+        GameHudVariant::MiniTicker => {
+            let mid_y = rect.top() + 22.0;
+            let mut left_x = rect.left() + 8.0;
+
+            // Mini Art
+            let art_rect = Rect::from_min_size(pos2(left_x, rect.top() + 8.0), vec2(28.0, 28.0));
+            if let Some(ref it) = item {
+                artwork(ui, &app.art, app.saved.covers.of(it), art_rect, 4.0);
+            } else {
+                ui.painter().rect_filled(art_rect, 4.0, veil(0.08));
+                ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::MUSIC_NOTE, glyph(fs(14.0)), accent);
+            }
+            left_x += 34.0;
+
+            // Right Controls
+            let mut right_x = rect.right() - 6.0;
+
+            // Close button
+            let close_r = Rect::from_center_size(pos2(right_x - 8.0, mid_y), Vec2::splat(18.0));
+            let close_id = if is_preview { Id::new("mt-close-prev") } else { Id::new("mt-close") };
+            let c_resp = ui.interact(close_r, close_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(close_r.center(), Align2::CENTER_CENTER, icon::X, glyph(fs(11.0)), MUTED);
+            if !is_preview && c_resp.clicked() {
+                actions.push(Action::ToggleGameOverlay);
+            }
+            right_x -= 20.0;
+
+            // Queue toggle
+            let q_r = Rect::from_center_size(pos2(right_x - 8.0, mid_y), Vec2::splat(18.0));
+            let q_id = if is_preview { Id::new("mt-queue-prev") } else { Id::new("mt-queue") };
+            let q_resp = ui.interact(q_r, q_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(q_r.center(), Align2::CENTER_CENTER, icon::QUEUE, glyph(fs(11.0)), if app.game_hud_queue_open { accent } else { MUTED });
+            if !is_preview && q_resp.clicked() {
+                actions.push(Action::ToggleGameHudQueue);
+            }
+            right_x -= 20.0;
+
+            // Next
+            let next_r = Rect::from_center_size(pos2(right_x - 8.0, mid_y), Vec2::splat(18.0));
+            let next_id = if is_preview { Id::new("mt-next-prev") } else { Id::new("mt-next") };
+            let n_resp = ui.interact(next_r, next_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(next_r.center(), Align2::CENTER_CENTER, icon::SKIP_FORWARD, solid(fs(11.0)), TEXT);
+            if !is_preview && n_resp.clicked() {
+                actions.push(Action::Next);
+            }
+            right_x -= 20.0;
+
+            // Play / Pause
+            let play_r = Rect::from_center_size(pos2(right_x - 10.0, mid_y), Vec2::splat(22.0));
+            let play_id = if is_preview { Id::new("mt-play-prev") } else { Id::new("mt-play") };
+            let p_resp = ui.interact(play_r, play_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().circle_filled(play_r.center(), 11.0, accent);
+            let p_sym = if is_playing { icon::PAUSE } else { icon::PLAY };
+            ui.painter().text(play_r.center(), Align2::CENTER_CENTER, p_sym, solid(fs(11.0)), contrast_text_for(accent));
+            if !is_preview && p_resp.clicked() {
+                actions.push(Action::Toggle);
+            }
+            right_x -= 24.0;
+
+            // Prev
+            let prev_r = Rect::from_center_size(pos2(right_x - 8.0, mid_y), Vec2::splat(18.0));
+            let prev_id = if is_preview { Id::new("mt-prev-prev") } else { Id::new("mt-prev") };
+            let pr_resp = ui.interact(prev_r, prev_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(prev_r.center(), Align2::CENTER_CENTER, icon::SKIP_BACK, solid(fs(11.0)), TEXT);
+            if !is_preview && pr_resp.clicked() {
+                actions.push(Action::Previous);
+            }
+            right_x -= 18.0;
+
+            // Center single-line ticker
+            let text_avail = (right_x - left_x - 6.0).max(40.0);
+            if let Some(ref it) = item {
+                let single_line = format!("{} • {}", it.title, it.subtitle);
+                label(ui, pos2(left_x, mid_y), Align2::LEFT_CENTER, &single_line, medium(fs(10.5)), TEXT, text_avail);
+            } else {
+                label(ui, pos2(left_x, mid_y), Align2::LEFT_CENTER, "No track playing", medium(fs(10.5)), MUTED, text_avail);
+            }
+
+            // Bottom micro scrubber
+            if app.saved.game_hud_show_scrubber {
+                let scrob_y = rect.top() + 42.0;
+                let frac = if dur_ms > 0 { (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.painter().hline(rect.left()..=rect.right(), scrob_y, Stroke::new(1.5_f32, veil(0.12)));
+                let fill_x = rect.left() + rect.width() * frac;
+                ui.painter().hline(rect.left()..=fill_x, scrob_y, Stroke::new(1.5_f32, accent));
+            }
+
+            // Queue Drawer
+            if app.game_hud_queue_open {
+                render_hud_queue_drawer(ui, app, actions, rect, rect.top() + 44.0, is_preview, accent);
+            }
+        }
+
+        GameHudVariant::StreamerBanner => {
+            // Left: Album Art + LIVE Badge
+            let art_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 10.0), vec2(64.0, 64.0));
+            if let Some(ref it) = item {
+                artwork(ui, &app.art, app.saved.covers.of(it), art_rect, 6.0);
+            } else {
+                ui.painter().rect_filled(art_rect, 6.0, veil(0.08));
+                ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::MUSIC_NOTE, glyph(fs(24.0)), accent);
+            }
+
+            // Red LIVE ON AIR pill badge
+            let live_r = Rect::from_min_size(pos2(art_rect.left() + 4.0, art_rect.top() + 4.0), vec2(36.0, 14.0));
+            ui.painter().rect_filled(live_r, 3.0, Color32::from_rgb(220, 38, 38));
+            ui.painter().text(live_r.center(), Align2::CENTER_CENTER, "LIVE", bold(fs(8.5)), Color32::WHITE);
+
+            // Right Controls Section
+            let mut top_rx = rect.right() - 8.0;
+            let top_y = rect.top() + 18.0;
+
+            // Close
+            let close_r = Rect::from_center_size(pos2(top_rx - 10.0, top_y), Vec2::splat(20.0));
+            let close_id = if is_preview { Id::new("sb-close-prev") } else { Id::new("sb-close") };
+            let c_resp = ui.interact(close_r, close_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(close_r.center(), Align2::CENTER_CENTER, icon::X, glyph(fs(12.0)), MUTED);
+            if !is_preview && c_resp.clicked() {
+                actions.push(Action::ToggleGameOverlay);
+            }
+            top_rx -= 24.0;
+
+            // Queue
+            let q_r = Rect::from_center_size(pos2(top_rx - 10.0, top_y), Vec2::splat(20.0));
+            let q_id = if is_preview { Id::new("sb-queue-prev") } else { Id::new("sb-queue") };
+            let q_resp = ui.interact(q_r, q_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let q_open = app.game_hud_queue_open;
+            ui.painter().text(q_r.center(), Align2::CENTER_CENTER, icon::QUEUE, glyph(fs(12.0)), if q_open { accent } else { MUTED });
+            if !is_preview && q_resp.clicked() {
+                actions.push(Action::ToggleGameHudQueue);
+            }
+            top_rx -= 24.0;
+
+            // Exit mode
+            let exit_r = Rect::from_center_size(pos2(top_rx - 10.0, top_y), Vec2::splat(20.0));
+            let exit_id = if is_preview { Id::new("sb-exit-prev") } else { Id::new("sb-exit") };
+            let e_resp = ui.interact(exit_r, exit_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(exit_r.center(), Align2::CENTER_CENTER, icon::SIGN_OUT, glyph(fs(12.0)), MUTED);
+            if !is_preview && e_resp.clicked() {
+                actions.push(Action::ExitGameMode);
+            }
+
+            // Bottom Right Transport
+            let bot_y = rect.top() + 54.0;
+            let mut bot_rx = rect.right() - 8.0;
+
+            // Next
+            let next_r = Rect::from_center_size(pos2(bot_rx - 10.0, bot_y), Vec2::splat(22.0));
+            let next_id = if is_preview { Id::new("sb-next-prev") } else { Id::new("sb-next") };
+            let n_resp = ui.interact(next_r, next_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(next_r.center(), Align2::CENTER_CENTER, icon::SKIP_FORWARD, solid(fs(13.0)), TEXT);
+            if !is_preview && n_resp.clicked() {
+                actions.push(Action::Next);
+            }
+            bot_rx -= 24.0;
+
+            // Play / Pause
+            let play_r = Rect::from_center_size(pos2(bot_rx - 12.0, bot_y), Vec2::splat(26.0));
+            let play_id = if is_preview { Id::new("sb-play-prev") } else { Id::new("sb-play") };
+            let p_resp = ui.interact(play_r, play_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().circle_filled(play_r.center(), 13.0, accent);
+            let p_sym = if is_playing { icon::PAUSE } else { icon::PLAY };
+            ui.painter().text(play_r.center(), Align2::CENTER_CENTER, p_sym, solid(fs(13.0)), contrast_text_for(accent));
+            if !is_preview && p_resp.clicked() {
+                actions.push(Action::Toggle);
+            }
+            bot_rx -= 28.0;
+
+            // Prev
+            let prev_r = Rect::from_center_size(pos2(bot_rx - 10.0, bot_y), Vec2::splat(22.0));
+            let prev_id = if is_preview { Id::new("sb-prev-prev") } else { Id::new("sb-prev") };
+            let pr_resp = ui.interact(prev_r, prev_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(prev_r.center(), Align2::CENTER_CENTER, icon::SKIP_BACK, solid(fs(13.0)), TEXT);
+            if !is_preview && pr_resp.clicked() {
+                actions.push(Action::Previous);
+            }
+
+            // Center: Title, Artist & Scrubber
+            let text_left = art_rect.right() + 12.0;
+            let text_avail = (rect.right() - 110.0 - text_left).max(60.0);
+            if let Some(ref it) = item {
+                label(ui, pos2(text_left, rect.top() + 20.0), Align2::LEFT_CENTER, &it.title, bold(fs(13.0)), TEXT, text_avail);
+                label(ui, pos2(text_left, rect.top() + 38.0), Align2::LEFT_CENTER, &it.subtitle, sans(fs(10.5)), MUTED, text_avail);
+            } else {
+                label(ui, pos2(text_left, rect.top() + 28.0), Align2::LEFT_CENTER, "No track playing", medium(fs(12.0)), MUTED, text_avail);
+            }
+
+            if app.saved.game_hud_show_scrubber {
+                let scrob_left = text_left;
+                let scrob_right = (rect.right() - 120.0).max(text_left + 40.0);
+                let scrob_y = rect.top() + 58.0;
+                let frac = if dur_ms > 0 { (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.painter().hline(scrob_left..=scrob_right, scrob_y, Stroke::new(2.5_f32, veil(0.15)));
+                let fill_x = scrob_left + (scrob_right - scrob_left) * frac;
+                ui.painter().hline(scrob_left..=fill_x, scrob_y, Stroke::new(2.5_f32, accent));
+                ui.painter().circle_filled(pos2(fill_x, scrob_y), 3.5, accent);
+            }
+
+            // Queue Drawer
+            if app.game_hud_queue_open {
+                render_hud_queue_drawer(ui, app, actions, rect, rect.top() + 84.0, is_preview, accent);
+            }
+        }
+
+        GameHudVariant::CyberpunkBevel => {
+            let neon_cyan = Color32::from_rgb(0, 240, 255);
+            let neon_magenta = Color32::from_rgb(255, 0, 85);
+            let header_mid_y = rect.top() + 18.0;
+
+            // Tech badge "[SYS::AURI // 160k OPUS]"
+            let badge_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 7.0), vec2(148.0, 20.0));
+            ui.painter().rect_filled(badge_rect, 2.0, neon_cyan.gamma_multiply(0.12));
+            ui.painter().rect_stroke(badge_rect, 2.0, Stroke::new(1.0_f32, neon_cyan.gamma_multiply(0.40)), StrokeKind::Inside);
+            ui.painter().text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                "[SYS::AURI // 160k OPUS]",
+                bold(fs(9.0)),
+                neon_cyan,
+            );
+
+            // Right header buttons
+            let mut right_x = rect.right() - 8.0;
+
+            // Close
+            let close_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+            let close_id = if is_preview { Id::new("cpb-close-prev") } else { Id::new("cpb-close") };
+            let c_resp = ui.interact(close_r, close_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(close_r.center(), Align2::CENTER_CENTER, icon::X, glyph(fs(13.0)), TEXT);
+            if !is_preview && c_resp.clicked() {
+                actions.push(Action::ToggleGameOverlay);
+            }
+            right_x -= 26.0;
+
+            // Exit mode
+            let exit_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+            let exit_id = if is_preview { Id::new("cpb-exit-prev") } else { Id::new("cpb-exit") };
+            let e_resp = ui.interact(exit_r, exit_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(exit_r.center(), Align2::CENTER_CENTER, icon::SIGN_OUT, glyph(fs(13.0)), neon_magenta);
+            if !is_preview && e_resp.clicked() {
+                actions.push(Action::ExitGameMode);
+            }
+            right_x -= 26.0;
+
+            // Queue toggle
+            let q_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+            let q_id = if is_preview { Id::new("cpb-queue-prev") } else { Id::new("cpb-queue") };
+            let q_resp = ui.interact(q_r, q_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let q_open = app.game_hud_queue_open;
+            ui.painter().text(q_r.center(), Align2::CENTER_CENTER, icon::QUEUE, glyph(fs(13.0)), if q_open { neon_cyan } else { MUTED });
+            if !is_preview && q_resp.clicked() {
+                actions.push(Action::ToggleGameHudQueue);
+            }
+
+            // Track details
+            let art_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 33.0), vec2(60.0, 60.0));
+            if let Some(ref it) = item {
+                artwork(ui, &app.art, app.saved.covers.of(it), art_rect, 2.0);
+                ui.painter().rect_stroke(art_rect, 2.0, Stroke::new(1.0_f32, neon_cyan.gamma_multiply(0.50)), StrokeKind::Inside);
+            } else {
+                ui.painter().rect_filled(art_rect, 2.0, veil(0.08));
+                ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::MUSIC_NOTE, glyph(fs(24.0)), neon_cyan);
+            }
+
+            let text_left = art_rect.right() + 10.0;
+            let text_avail = rect.right() - text_left - 10.0;
+            if let Some(ref it) = item {
+                label(ui, pos2(text_left, rect.top() + 42.0), Align2::LEFT_CENTER, &it.title, bold(fs(12.5)), TEXT, text_avail);
+                label(ui, pos2(text_left, rect.top() + 57.0), Align2::LEFT_CENTER, &it.subtitle, sans(fs(10.5)), neon_cyan.gamma_multiply(0.85), text_avail);
+            } else {
+                label(ui, pos2(text_left, rect.top() + 48.0), Align2::LEFT_CENTER, "No track playing", medium(fs(12.0)), MUTED, text_avail);
+            }
+
+            // Scrubber
+            if app.saved.game_hud_show_scrubber {
+                let scrob_y = rect.top() + 79.0;
+                let scrob_left = text_left + 34.0;
+                let scrob_right = rect.right() - 44.0;
+                let pos_str = format_ms(pos_ms);
+                let dur_str = format_ms(dur_ms);
+                label(ui, pos2(text_left, scrob_y), Align2::LEFT_CENTER, &pos_str, sans(fs(9.0)), MUTED, 30.0);
+                label(ui, pos2(rect.right() - 10.0, scrob_y), Align2::RIGHT_CENTER, &dur_str, sans(fs(9.0)), MUTED, 30.0);
+
+                let frac = if dur_ms > 0 { (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.painter().hline(scrob_left..=scrob_right, scrob_y, Stroke::new(2.5_f32, veil(0.18)));
+                let fill_x = scrob_left + (scrob_right - scrob_left) * frac;
+                ui.painter().hline(scrob_left..=fill_x, scrob_y, Stroke::new(2.5_f32, neon_cyan));
+                ui.painter().rect_filled(Rect::from_center_size(pos2(fill_x, scrob_y), Vec2::splat(7.0)), 1.0, neon_magenta);
+            }
+
+            // Controls row
+            let ctrl_y = rect.top() + 117.0;
+            let play_center_x = if app.saved.game_hud_show_volume { rect.left() + 115.0 } else { rect.center().x };
+
+            // Prev
+            let prev_r = Rect::from_center_size(pos2(play_center_x - 32.0, ctrl_y), Vec2::splat(24.0));
+            let prev_id = if is_preview { Id::new("cpb-prev-prev") } else { Id::new("cpb-prev") };
+            let pr_resp = ui.interact(prev_r, prev_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(prev_r.center(), Align2::CENTER_CENTER, icon::SKIP_BACK, solid(fs(14.0)), TEXT);
+            if !is_preview && pr_resp.clicked() {
+                actions.push(Action::Previous);
+            }
+
+            // Play / Pause (Neon cyan tech box)
+            let play_r = Rect::from_center_size(pos2(play_center_x, ctrl_y), Vec2::splat(28.0));
+            let play_id = if is_preview { Id::new("cpb-play-prev") } else { Id::new("cpb-play") };
+            let pl_resp = ui.interact(play_r, play_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().rect_filled(play_r, 3.0, neon_cyan);
+            let p_sym = if is_playing { icon::PAUSE } else { icon::PLAY };
+            ui.painter().text(play_r.center(), Align2::CENTER_CENTER, p_sym, solid(fs(14.0)), Color32::BLACK);
+            if !is_preview && pl_resp.clicked() {
+                actions.push(Action::Toggle);
+            }
+
+            // Next
+            let next_r = Rect::from_center_size(pos2(play_center_x + 32.0, ctrl_y), Vec2::splat(24.0));
+            let next_id = if is_preview { Id::new("cpb-next-prev") } else { Id::new("cpb-next") };
+            let nx_resp = ui.interact(next_r, next_id, if is_preview { Sense::hover() } else { Sense::click() });
+            ui.painter().text(next_r.center(), Align2::CENTER_CENTER, icon::SKIP_FORWARD, solid(fs(14.0)), TEXT);
+            if !is_preview && nx_resp.clicked() {
+                actions.push(Action::Next);
+            }
+
+            // Volume
+            if app.saved.game_hud_show_volume {
+                let vol_icon_x = play_center_x + 58.0;
+                let vol_bar_left = vol_icon_x + 14.0;
+                let vol_bar_right = rect.right() - 44.0;
+                let vol_frac = app.saved.volume.clamp(0.0, 1.0);
+                ui.painter().hline(vol_bar_left..=vol_bar_right, ctrl_y, Stroke::new(2.5_f32, veil(0.18)));
+                let v_fill = vol_bar_left + (vol_bar_right - vol_bar_left) * vol_frac;
+                ui.painter().hline(vol_bar_left..=v_fill, ctrl_y, Stroke::new(2.5_f32, neon_cyan));
+                ui.painter().rect_filled(Rect::from_center_size(pos2(v_fill, ctrl_y), Vec2::splat(6.0)), 1.0, neon_cyan);
+                label(ui, pos2(rect.right() - 10.0, ctrl_y), Align2::RIGHT_CENTER, &format!("{:.0}%", vol_frac * 100.0), sans(fs(9.5)), neon_cyan, 30.0);
+            }
+
+            // Queue Drawer
+            if app.game_hud_queue_open {
+                render_hud_queue_drawer(ui, app, actions, rect, rect.top() + 144.0, is_preview, neon_cyan);
+            }
+        }
+
+        GameHudVariant::GlassmorphismHud | GameHudVariant::ClassicCard => {
+            // Header: mid_y around rect.top() + 18.0
+            let header_mid_y = rect.top() + 18.0;
+
+            // Badge
+            let badge_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 7.0), vec2(94.0, 20.0));
+            let badge_label = if variant == GameHudVariant::GlassmorphismHud { "GLASS HUD" } else { "GAMING HUD" };
+            ui.painter().rect_filled(badge_rect, 4.0, accent.gamma_multiply(0.18));
+            ui.painter().text(
+                pos2(badge_rect.left() + 8.0, badge_rect.center().y),
+                Align2::LEFT_CENTER,
+                if variant == GameHudVariant::GlassmorphismHud { icon::DROP } else { icon::LIGHTNING },
+                glyph(fs(11.0)),
+                accent,
+            );
+            ui.painter().text(
+                pos2(badge_rect.left() + 22.0, badge_rect.center().y),
+                Align2::LEFT_CENTER,
+                badge_label,
+                bold(fs(9.5)),
+                accent,
+            );
+
+            // Drag grip "⋮⋮"
+            ui.painter().text(
+                pos2(rect.left() + 112.0, header_mid_y),
+                Align2::LEFT_CENTER,
+                "⋮⋮",
+                bold(fs(12.0)),
+                MUTED.gamma_multiply(0.6),
+            );
+
+            // Right header buttons
+            let mut right_x = rect.right() - 8.0;
+
+            // Close HUD button (X)
+            let close_id = if is_preview { Id::new("game-hud-close-prev") } else { Id::new("game-hud-close") };
+            let close_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+            let c_resp = ui.interact(close_r, close_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let c_hov = hover_of(ui, &c_resp);
+            ui.painter().circle_filled(close_r.center(), 11.0, veil(0.08 * c_hov));
+            ui.painter().text(close_r.center(), Align2::CENTER_CENTER, icon::X, glyph(fs(13.0)), if c_hov > 0.1 { TEXT } else { MUTED });
+            describe(&c_resp, if is_preview { "Close HUD (Ctrl+Shift+G in-game)" } else { "Hide HUD (Ctrl+Shift+G to reopen)" });
+            if !is_preview && c_resp.clicked() {
+                actions.push(Action::ToggleGameOverlay);
+            }
+            right_x -= 26.0;
+
+            // Exit Gaming Mode button (SIGN_OUT)
+            let exit_id = if is_preview { Id::new("game-hud-exit-prev") } else { Id::new("game-hud-exit-mode") };
+            let exit_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+            let e_resp = ui.interact(exit_r, exit_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let e_hov = hover_of(ui, &e_resp);
+            ui.painter().circle_filled(exit_r.center(), 11.0, veil(0.08 * e_hov));
+            ui.painter().text(exit_r.center(), Align2::CENTER_CENTER, icon::SIGN_OUT, glyph(fs(13.0)), if e_hov > 0.1 { Color32::from_rgb(239, 68, 68) } else { MUTED });
+            describe(&e_resp, "Exit Gaming Mode (Restore Normal AURI)");
+            if !is_preview && e_resp.clicked() {
+                actions.push(Action::ExitGameMode);
+            }
+            right_x -= 26.0;
+
+            // Audio Device Selector (Headphones vs Speakers)
+            if app.saved.game_hud_show_audio_picker {
+                let cur_dev = app.player.device_name();
+                let dev_sym = device_icon(cur_dev.as_deref());
+                let dev_id = if is_preview { Id::new("game-hud-audio-prev") } else { Id::new("game-hud-audio-dev-btn") };
+                let dev_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+                let dev_resp = ui.interact(dev_r, dev_id, if is_preview { Sense::hover() } else { Sense::click() });
+                let dev_hov = hover_of(ui, &dev_resp);
+                let dev_open = !is_preview && egui::Popup::menu(&dev_resp).is_open();
+                ui.painter().circle_filled(dev_r.center(), 11.0, if dev_open { accent.gamma_multiply(0.25) } else { veil(0.08 * dev_hov) });
+                ui.painter().text(dev_r.center(), Align2::CENTER_CENTER, dev_sym, glyph(fs(13.0)), if dev_open || dev_hov > 0.1 { accent } else { MUTED });
+                describe(&dev_resp, if is_preview { "Switch Audio Output Device (Preview)" } else { "Switch Audio Output Device" });
+
+                if !is_preview {
+                    egui::Popup::menu(&dev_resp)
+                        .gap(4.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            let frame = Frame::new()
+                                .fill(Color32::from_rgb(18, 20, 26))
+                                .stroke(Stroke::new(1.0_f32, veil(0.20)))
+                                .corner_radius(8.0)
+                                .inner_margin(Margin::same(6));
+                            frame.show(ui, |ui| {
+                                let w = 220.0;
+                                ui.set_width(w);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Audio Output").font(bold(fs(11.0))).color(TEXT));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                                        ui.painter().text(r_rect.center(), Align2::CENTER_CENTER, icon::ARROWS_CLOCKWISE, glyph(fs(11.0)), MUTED);
+                                        describe(&r_resp, "Refresh devices");
+                                        if r_resp.clicked() {
+                                            actions.push(Action::RefreshAudioDevices);
+                                        }
+                                    });
+                                });
+                                ui.add_space(3.0);
+
+                                // System default option
+                                let is_def = app.saved.audio_device.is_none();
+                                let (row_r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                                let hov = hover_of(ui, &resp);
+                                let bg = if is_def { accent.gamma_multiply(0.20) } else { veil(0.04 * hov) };
+                                ui.painter().rect_filled(row_r, 4.0, bg);
+                                ui.painter().text(pos2(row_r.left() + 12.0, row_r.center().y), Align2::CENTER_CENTER, icon::SPEAKER_SIMPLE_HIGH, glyph(fs(12.0)), if is_def { accent } else { MUTED });
+                                ui.painter().text(pos2(row_r.left() + 26.0, row_r.center().y), Align2::LEFT_CENTER, "System Default", medium(fs(11.0)), if is_def { accent } else { TEXT });
+                                if is_def {
+                                    ui.painter().text(pos2(row_r.right() - 12.0, row_r.center().y), Align2::CENTER_CENTER, icon::CHECK, glyph(fs(11.0)), accent);
+                                }
+                                if resp.clicked() {
+                                    actions.push(Action::SetAudioDevice(None));
+                                    ui.close();
+                                }
+
+                                // Other devices
+                                for dev in &app.audio_devices {
+                                    let is_active = app.saved.audio_device.as_deref() == Some(dev.as_str());
+                                    let (row_r, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                                    let hov = hover_of(ui, &resp);
+                                    let bg = if is_active { accent.gamma_multiply(0.20) } else { veil(0.04 * hov) };
+                                    ui.painter().rect_filled(row_r, 4.0, bg);
+                                    let d_sym = device_icon(Some(dev.as_str()));
+                                    ui.painter().text(pos2(row_r.left() + 12.0, row_r.center().y), Align2::CENTER_CENTER, d_sym, glyph(fs(12.0)), if is_active { accent } else { MUTED });
+                                    label(ui, pos2(row_r.left() + 26.0, row_r.center().y), Align2::LEFT_CENTER, dev, medium(fs(11.0)), if is_active { accent } else { TEXT }, w - 44.0);
+                                    if is_active {
+                                        ui.painter().text(pos2(row_r.right() - 12.0, row_r.center().y), Align2::CENTER_CENTER, icon::CHECK, glyph(fs(11.0)), accent);
+                                    }
+                                    if resp.clicked() {
+                                        actions.push(Action::SetAudioDevice(Some(dev.clone())));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                }
+                right_x -= 26.0;
+            }
+
+            // Queue toggle button (icon::QUEUE)
+            let q_id = if is_preview { Id::new("game-hud-queue-prev") } else { Id::new("game-hud-queue-btn") };
+            let q_r = Rect::from_center_size(pos2(right_x - 10.0, header_mid_y), Vec2::splat(22.0));
+            let q_resp = ui.interact(q_r, q_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let q_hov = hover_of(ui, &q_resp);
+            let q_open = app.game_hud_queue_open;
+            ui.painter().circle_filled(q_r.center(), 11.0, if q_open { accent.gamma_multiply(0.25) } else { veil(0.08 * q_hov) });
+            ui.painter().text(q_r.center(), Align2::CENTER_CENTER, icon::QUEUE, glyph(fs(13.0)), if q_open || q_hov > 0.1 { accent } else { MUTED });
+            describe(&q_resp, if is_preview { "View Queue (Preview)" } else if q_open { "Hide Queue" } else { "View & Manipulate Queue" });
+            if !is_preview && q_resp.clicked() {
+                actions.push(Action::ToggleGameHudQueue);
+            }
+
+            // Track Details: album art, song title & artist, progress scrubber
+            let art_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 33.0), vec2(60.0, 60.0));
+            if app.saved.game_hud_show_art {
+                if let Some(ref it) = item {
+                    artwork(ui, &app.art, app.saved.covers.of(it), art_rect, 6.0);
+                } else {
+                    ui.painter().rect_filled(art_rect, 6.0, veil(0.08));
+                    ui.painter().text(art_rect.center(), Align2::CENTER_CENTER, icon::MUSIC_NOTE, glyph(fs(24.0)), accent);
+                }
+            }
+
+            let text_left = if app.saved.game_hud_show_art { art_rect.right() + 10.0 } else { rect.left() + 12.0 };
+            let text_avail = rect.right() - text_left - 10.0;
+
+            if let Some(ref it) = item {
+                label(ui, pos2(text_left, rect.top() + 42.0), Align2::LEFT_CENTER, &it.title, bold(fs(12.5)), TEXT, text_avail);
+                label(ui, pos2(text_left, rect.top() + 57.0), Align2::LEFT_CENTER, &it.subtitle, sans(fs(10.5)), MUTED, text_avail);
+            } else {
+                label(ui, pos2(text_left, rect.top() + 48.0), Align2::LEFT_CENTER, "No track playing", medium(fs(12.0)), MUTED, text_avail);
+            }
+
+            // Scrubber
+            if app.saved.game_hud_show_scrubber {
+                let scrob_y = rect.top() + 79.0;
+                let time_w = 30.0;
+                let scrob_left = text_left + time_w + 4.0;
+                let scrob_right = rect.right() - 10.0 - time_w - 4.0;
+
+                let pos_str = format_ms(pos_ms);
+                let dur_str = format_ms(dur_ms);
+                label(ui, pos2(text_left, scrob_y), Align2::LEFT_CENTER, &pos_str, sans(fs(9.0)), MUTED, time_w);
+                label(ui, pos2(rect.right() - 10.0, scrob_y), Align2::RIGHT_CENTER, &dur_str, sans(fs(9.0)), MUTED, time_w);
+
+                let scrob_id = if is_preview { Id::new("game-hud-scrubber-prev") } else { Id::new("game-hud-scrubber") };
+                let bar_rect = Rect::from_min_max(pos2(scrob_left, scrob_y - 6.0), pos2(scrob_right, scrob_y + 6.0));
+                let bar_resp = ui.interact(bar_rect, scrob_id, if is_preview { Sense::hover() } else { Sense::click_and_drag() });
+                let bar_hov = hover_of(ui, &bar_resp);
+                let pointed = bar_resp.interact_pointer_pos().map(|pos| ((pos.x - scrob_left) / (scrob_right - scrob_left)).clamp(0.0, 1.0));
+
+                let mut scrub_pos_ms = pos_ms;
+                if !is_preview {
+                    if let (true, Some(frac)) = (bar_resp.dragged() || bar_resp.is_pointer_button_down_on(), pointed) {
+                        if dur_ms > 0 {
+                            scrub_pos_ms = (frac * dur_ms as f32) as u64;
+                        }
+                    }
+                    let last_seek_id = Id::new("game-hud-scrub-last-seek");
+                    let now = ui.input(|i| i.time);
+                    let is_commit = bar_resp.clicked() || bar_resp.drag_stopped();
+                    let should_drag_seek = bar_resp.dragged() && ui.data(|d| d.get_temp::<f64>(last_seek_id)).map_or(true, |t| now - t > 0.20);
+                    if (is_commit || should_drag_seek) && dur_ms > 0 {
+                        if let Some(frac) = pointed {
+                            let target_ms = (frac * dur_ms as f32) as u64;
+                            actions.push(Action::Seek(target_ms));
+                            ui.data_mut(|d| d.insert_temp(last_seek_id, now));
+                        }
+                    }
+                }
+
+                let frac = if dur_ms > 0 { (scrub_pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.painter().hline(scrob_left..=scrob_right, scrob_y, Stroke::new(2.5_f32, veil(0.15)));
+                let fill_x = scrob_left + (scrob_right - scrob_left) * frac;
+                ui.painter().hline(scrob_left..=fill_x, scrob_y, Stroke::new(2.5_f32, accent));
+                ui.painter().circle_filled(pos2(fill_x, scrob_y), 3.5 + 1.0 * bar_hov, accent);
+            }
+
+            // Controls row
+            let ctrl_y = rect.top() + 117.0;
+
+            // Heart / Favorite button
+            if app.saved.game_hud_show_heart {
+                let heart_x = rect.left() + 20.0;
+                let heart_r = Rect::from_center_size(pos2(heart_x, ctrl_y), Vec2::splat(24.0));
+                let heart_id = if is_preview { Id::new("game-hud-heart-prev") } else { Id::new("game-hud-heart") };
+                if let Some(ref it) = item {
+                    let liked = it.is_song() && app.saved.liked.iter().any(|l| l.video_id == it.video_id);
+                    let (heart_font, heart_col, hint) = if liked {
+                        (solid(fs(15.0)), accent, "Remove from Liked")
+                    } else {
+                        (glyph(fs(15.0)), MUTED, "Add to Liked")
+                    };
+                    let resp = icon_button(ui, heart_r, heart_id, icon::HEART, heart_font, heart_col, if is_preview { "Favorite (Preview)" } else { hint });
+                    if !is_preview && resp.clicked() {
+                        actions.push(Action::Like(it.clone()));
+                    }
+                } else {
+                    ui.painter().text(heart_r.center(), Align2::CENTER_CENTER, icon::HEART, glyph(fs(15.0)), FAINT.gamma_multiply(0.3));
+                }
+            }
+
+            // Center Playback controls
+            let play_center_x = if app.saved.game_hud_show_volume {
+                if app.saved.game_hud_show_heart { rect.left() + 115.0 } else { rect.left() + 90.0 }
+            } else {
+                rect.center().x
+            };
+
+            // Prev
+            let prev_r = Rect::from_center_size(pos2(play_center_x - 32.0, ctrl_y), Vec2::splat(24.0));
+            let prev_id = if is_preview { Id::new("game-hud-prev-prev") } else { Id::new("game-hud-prev") };
+            let pr_resp = icon_button(ui, prev_r, prev_id, icon::SKIP_BACK, solid(fs(14.0)), TEXT, if is_preview { "Prev (Preview)" } else { "Previous track" });
+            if !is_preview && pr_resp.clicked() {
+                actions.push(Action::Previous);
+            }
+
+            // Play / Pause
+            let play_rect = Rect::from_center_size(pos2(play_center_x, ctrl_y), Vec2::splat(28.0));
+            let play_id = if is_preview { Id::new("game-hud-play-prev") } else { Id::new("game-hud-play") };
+            let play_resp = ui.interact(play_rect, play_id, if is_preview { Sense::hover() } else { Sense::click() });
+            let play_hov = hover_of(ui, &play_resp);
+            ui.painter().circle_filled(play_rect.center(), 14.0, accent.lerp_to_gamma(Color32::WHITE, 0.15 * play_hov));
+            let p_sym = if is_playing { icon::PAUSE } else { icon::PLAY };
+            ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, p_sym, solid(fs(14.0)), contrast_text_for(accent));
+            describe(&play_resp, if is_preview { "Play/Pause (Preview)" } else if is_playing { "Pause" } else { "Play" });
+            if !is_preview && play_resp.clicked() {
+                actions.push(Action::Toggle);
+            }
+
+            // Next
+            let next_r = Rect::from_center_size(pos2(play_center_x + 32.0, ctrl_y), Vec2::splat(24.0));
+            let next_id = if is_preview { Id::new("game-hud-next-prev") } else { Id::new("game-hud-next") };
+            let nx_resp = icon_button(ui, next_r, next_id, icon::SKIP_FORWARD, solid(fs(14.0)), TEXT, if is_preview { "Next (Preview)" } else { "Next track" });
+            if !is_preview && nx_resp.clicked() {
+                actions.push(Action::Next);
+            }
+
+            // Volume slider & mute
+            if app.saved.game_hud_show_volume {
+                let vol_icon_x = play_center_x + 58.0;
+                let vol_muted = app.saved.volume <= 0.001;
+                let v_sym = if vol_muted { icon::SPEAKER_SLASH } else { icon::SPEAKER_HIGH };
+                let v_icon_r = Rect::from_center_size(pos2(vol_icon_x, ctrl_y), Vec2::splat(22.0));
+                let vi_id = if is_preview { Id::new("game-hud-vol-mute-prev") } else { Id::new("game-hud-vol-mute") };
+                let vi_resp = ui.interact(v_icon_r, vi_id, if is_preview { Sense::hover() } else { Sense::click() });
+                ui.painter().text(v_icon_r.center(), Align2::CENTER_CENTER, v_sym, glyph(fs(13.0)), if vol_muted { MUTED } else { accent });
+                describe(&vi_resp, if is_preview { "Mute toggle (Preview)" } else if vol_muted { "Unmute" } else { "Mute" });
+                if !is_preview && vi_resp.clicked() {
+                    let last_vol_id = Id::new("game-hud-unmute-vol");
+                    if vol_muted {
+                        let restore_v = ui.data(|d| d.get_temp::<f32>(last_vol_id)).unwrap_or(0.8);
+                        actions.push(Action::Volume(restore_v));
+                    } else {
+                        ui.data_mut(|d| d.insert_temp(last_vol_id, app.saved.volume));
+                        actions.push(Action::Volume(0.0));
+                    }
+                }
+
+                let vol_bar_left = vol_icon_x + 14.0;
+                let vol_bar_right = rect.right() - 44.0;
+                let vol_bar_r = Rect::from_min_max(pos2(vol_bar_left, ctrl_y - 6.0), pos2(vol_bar_right, ctrl_y + 6.0));
+                let vol_id = if is_preview { Id::new("game-hud-vol-bar-prev") } else { Id::new("game-hud-vol-bar") };
+                let vol_resp = ui.interact(vol_bar_r, vol_id, if is_preview { Sense::hover() } else { Sense::click_and_drag() });
+                let vol_hov = hover_of(ui, &vol_resp);
+                let vol_frac = app.saved.volume.clamp(0.0, 1.0);
+                ui.painter().hline(vol_bar_left..=vol_bar_right, ctrl_y, Stroke::new(2.5_f32, veil(0.15)));
+                let v_fill = vol_bar_left + (vol_bar_right - vol_bar_left) * vol_frac;
+                ui.painter().hline(vol_bar_left..=v_fill, ctrl_y, Stroke::new(2.5_f32, accent));
+                ui.painter().circle_filled(pos2(v_fill, ctrl_y), 3.5 + 1.0 * vol_hov, accent);
+
+                label(ui, pos2(rect.right() - 10.0, ctrl_y), Align2::RIGHT_CENTER, &format!("{:.0}%", vol_frac * 100.0), sans(fs(9.5)), TEXT, 30.0);
+
+                if !is_preview && (vol_resp.clicked() || vol_resp.dragged()) {
+                    if let Some(pos) = vol_resp.interact_pointer_pos() {
+                        let new_v = ((pos.x - vol_bar_left) / (vol_bar_right - vol_bar_left)).clamp(0.0, 1.0);
+                        actions.push(Action::Volume(new_v));
+                    }
+                }
+            }
+
+            // Queue Drawer
+            let base_h = if variant == GameHudVariant::GlassmorphismHud { 136.0 } else { 144.0 };
+            if app.game_hud_queue_open {
+                render_hud_queue_drawer(ui, app, actions, rect, rect.top() + base_h, is_preview, accent);
+            }
+        }
+    }
+}
+
+pub fn draw_game_hud(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
+    let mut actions = Vec::new();
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            let rect = ui.max_rect();
+            render_quick_hud_card(ui, app, &mut actions, rect, false);
+        });
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::GameHudPosition;
+
+    #[test]
+    fn test_banner_alpha_blend() {
+        let bytes = include_bytes!("../assets/banner_left.jpg");
+        let img = image::load_from_memory(bytes).unwrap().to_rgba8();
+        let (w, h) = img.dimensions();
+        let mut transparent_count = 0;
+        let mut opaque_count = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let p = img.get_pixel(x, y);
+                let v = p[0].max(p[1]).max(p[2]);
+                if v <= 16 {
+                    transparent_count += 1;
+                } else if v >= 32 {
+                    opaque_count += 1;
+                }
+            }
+        }
+        println!("Transparent pixels: {}, Opaque pixels: {}, Total: {}", transparent_count, opaque_count, w * h);
+        assert!(transparent_count > (w * h) / 2);
+    }
+
+    #[test]
+    fn links_each_artist_name_to_its_own_page() {
+        let credit = |name: &str, id: &str| (name.to_owned(), id.to_owned());
+        let mut song = Item {
+            subtitle: "Çağrı Sinci, Şehinşah & Çağrı Sinci Jr • 4.9M plays".to_owned(),
+            artists: vec![
+                credit("Çağrı Sinci", "UC1"),
+                credit("Şehinşah", "UC2"),
+                credit("Çağrı Sinci Jr", "UC3"),
+            ],
+            ..Item::default()
+        };
+        assert_eq!(artist_spans(&song), [(0..11, "UC1"), (13..21, "UC2"), (24..38, "UC3")]);
+
+        song.artists = vec![credit("Çağrı Sinci Jr", "UC3"), credit("Şehinşah", "UC2"), credit("Nobody", "UC9")];
+        assert_eq!(artist_spans(&song), [(24..38, "UC3"), (13..21, "UC2")]);
+
+        song.artists.clear();
+        assert!(artist_spans(&song).is_empty());
+        song.artist_id = "UC1".to_owned();
+        assert_eq!(artist_spans(&song), [(0..51, "UC1")]);
+    }
+
+    #[test]
+    fn keeps_the_now_playing_tint_dark_enough_for_white_text() {
+        let contrast = |ink: Color32, paper: Color32| (luminance(ink) + 0.05) / (luminance(paper) + 0.05);
+        let pale = rgb(0x86917F);
+        assert!(contrast(TEXT, pale) < 3.0);
+        let tint = dimmed(pale, STAGE_LUMINANCE);
+        assert!(contrast(TEXT, tint) > 4.5);
+        assert!(tint.g() > tint.r() && tint.r() > tint.b());
+        assert_eq!(dimmed(PANEL, STAGE_LUMINANCE), PANEL);
+    }
+
+    #[test]
+    fn draws_text_with_every_system_font_it_finds() {
+        for (name, bytes) in fallback_fonts() {
+            let mut fonts = FontDefinitions::empty();
+            fonts.font_data.insert(name.clone(), Arc::new(FontData::from_static(bytes)));
+            fonts.families.insert(FontFamily::Proportional, vec![name.clone()]);
+            fonts.families.insert(FontFamily::Monospace, vec![name.clone()]);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            let _ = ctx.run(Default::default(), |_| {});
+            let text: String = "A1中한กकبאঅத"
+                .chars()
+                .filter(|c| ctx.fonts_mut(|fonts| fonts.has_glyph(&sans(16.0), *c)))
+                .collect();
+            let galley = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text.clone(), sans(16.0), TEXT));
+            let blank = galley
+                .rows
+                .iter()
+                .flat_map(|row| &row.glyphs)
+                .any(|glyph| glyph.uv_rect.size == Vec2::ZERO);
+            assert!(!blank, "{name} cannot draw {text:?}");
+        }
+    }
+
+    #[test]
+    fn test_paint_glass_grain_generates_mesh() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                paint_glass_grain(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 40.0)), 6.0, 0.20);
+                // Also test zero strength bypass
+                paint_glass_grain(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 40.0)), 6.0, 0.0);
+            });
+        });
+    }
+
+    #[test]
+    fn test_device_icon_categorization() {
+        assert_eq!(device_icon(Some("Realtek High Definition Audio")), icon::SPEAKER_HIGH);
+        assert_eq!(device_icon(Some("SteelSeries Arctis Nova 7")), icon::HEADPHONES);
+        assert_eq!(device_icon(Some("HyperX Cloud II Wireless")), icon::HEADPHONES);
+        assert_eq!(device_icon(Some("Bluetooth Audio Receiver")), icon::BLUETOOTH);
+        assert_eq!(device_icon(Some("NVIDIA High Definition Audio (HDMI/DisplayPort)")), icon::TELEVISION);
+        assert_eq!(device_icon(None), icon::SPEAKER_HIGH);
+    }
+
+    #[test]
+    fn test_app_icon_loads_cleanly() {
+        let icon = app_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // Verify icon loaded non-empty pixels with solid alpha
+        let has_content = icon.rgba.chunks(4).any(|c| c[0] > 0 || c[1] > 0 || c[2] > 0);
+        let has_opaque = icon.rgba.chunks(4).any(|c| c[3] > 200);
+        assert!(has_content && has_opaque);
+    }
+
+    #[test]
+    fn test_game_hud_proportional_scaling_and_positions() {
+        assert_eq!(GameHudPosition::ALL.len(), 8);
+        assert_eq!(GameHudPosition::ALL[0], GameHudPosition::TopRight);
+        assert_eq!(GameHudPosition::ALL[5], GameHudPosition::BottomLeft);
+        assert_eq!(GameHudPosition::ALL[6], GameHudPosition::Center);
+        assert_eq!(GameHudPosition::ALL[7], GameHudPosition::Custom);
+
+        let calc_scale = |s: f32, fs: f32| (s * fs).clamp(0.70, 1.80);
+        assert_eq!(calc_scale(1.0, 1.0), 1.0);
+        assert_eq!(calc_scale(0.70, 0.80), 0.70);
+        assert_eq!(calc_scale(1.60, 1.50), 1.80);
+        assert_eq!(calc_scale(1.20, 1.10), 1.32);
+    }
+
+    #[test]
+    fn test_history_date_bucketing_and_civil_conversion() {
+        let (y, m, d) = civil_from_days(days_from_civil(2026, 12, 1));
+        assert_eq!((y, m, d), (2026, 12, 1));
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+
+        let now = (days_from_civil(2026, 12, 1) * 86400 + 15 * 3600) as u64;
+        assert_eq!(
+            history_bucket_and_label(0, now, 0),
+            (HistoryDayBucket::Earlier, "Earlier".to_owned())
+        );
+        assert_eq!(
+            history_bucket_and_label(now - 30, now, 0),
+            (HistoryDayBucket::Today, "Just now".to_owned())
+        );
+        assert_eq!(
+            history_bucket_and_label(now - 900, now, 0),
+            (HistoryDayBucket::Today, "15m ago".to_owned())
+        );
+        let (b_yday, lbl_yday) = history_bucket_and_label(now - 86400, now, 0);
+        assert_eq!(b_yday, HistoryDayBucket::Yesterday);
+        assert!(lbl_yday.starts_with("Yesterday · 3:00 PM"));
+
+        let (b_week, lbl_week) = history_bucket_and_label(now - 3 * 86400, now, 0);
+        assert_eq!(b_week, HistoryDayBucket::ThisWeek);
+        assert!(lbl_week.contains("Nov 28"));
+
+        let (b_older, lbl_older) = history_bucket_and_label(now - 10 * 86400, now, 0);
+        assert_eq!(b_older, HistoryDayBucket::Older);
+        assert!(lbl_older.contains("Nov 21"));
+    }
+}
