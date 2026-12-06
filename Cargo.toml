@@ -10,6 +10,7 @@ keywords = ["youtube-music", "music", "player", "egui", "desktop", "gaming"]
 categories = ["multimedia::audio"]
 
 [dependencies]
+auri-dsp = { git = "https://github.com/SuryakiranMK/AURI-Mobile.git", rev = "efdac0b93b37964333bd38ec68f74070a7d7f918", version = "1.0.0" }
 arboard = "3"
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 egui-phosphor = { version = "0.11", default-features = false, features = ["regular", "fill"] }
