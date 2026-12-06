@@ -404,6 +404,7 @@ version = "3.1.1"
 dependencies = [
  "arboard",
  "async-channel",
+ "auri-dsp",
  "block2 0.6.2",
  "eframe",
  "egui-phosphor",
@@ -426,6 +427,14 @@ dependencies = [
  "windows 0.61.3",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "auri-dsp"
+version = "1.0.0"
+source = "git+https://github.com/SuryakiranMK/AURI-Mobile.git?rev=efdac0b93b37964333bd38ec68f74070a7d7f918#efdac0b93b37964333bd38ec68f74070a7d7f918"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
