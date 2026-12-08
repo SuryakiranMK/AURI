@@ -3211,6 +3211,148 @@ fn paint_hero_mosaic(ui: &Ui, art: &Art, cells: &[String], rect: Rect) {
     }
 }
 
+struct HeroMenu<'a> {
+    songs: &'a [Item],
+    find_key: Id,
+    pinned: Option<bool>,
+    allow_share: bool,
+}
+
+fn playlist_menu_actions(ui: &mut Ui, cx: &mut Cx, header: &Item, menu: &HeroMenu<'_>) {
+    ui.set_width(MENU_WIDTH);
+    let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
+    let mut choice: Option<Action> = None;
+    let mut close = false;
+    let has_songs = menu.songs.iter().any(Item::is_song);
+
+    if has_songs && menu_row(ui, icon::SHUFFLE, glyph(17.0), accent, "Shuffle play").clicked() {
+        choice = Some(Action::ShufflePlay(menu.songs.to_vec()));
+    }
+    if menu_row(ui, icon::MAGNIFYING_GLASS, glyph(17.0), MUTED, "Find in playlist").clicked() {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(menu.find_key.with("open"), true);
+            d.insert_temp(menu.find_key.with("focus"), true);
+        });
+        close = true;
+    }
+    if let Some(seed) = menu.songs.iter().find(|s| s.is_song()) {
+        if menu_row(ui, icon::BROADCAST, glyph(17.0), accent, "Start mix").clicked() {
+            choice = Some(Action::StartRadio(seed.clone()));
+        }
+    }
+    if has_songs && menu_row(ui, icon::ARROW_BEND_DOWN_RIGHT, glyph(17.0), MUTED, "Play next").clicked() {
+        choice = Some(Action::PlayNextBatch(menu.songs.to_vec()));
+    }
+    if has_songs && menu_row(ui, icon::LIST_PLUS, glyph(17.0), MUTED, "Add to queue").clicked() {
+        choice = Some(Action::EnqueueBatch(menu.songs.to_vec()));
+    }
+    if menu.allow_share || menu.pinned.is_some() {
+        menu_divider(ui);
+    }
+    if menu.allow_share && menu_row(ui, icon::SHARE_NETWORK, glyph(17.0), MUTED, "Share").clicked() {
+        choice = Some(Action::Share(header.clone()));
+    }
+    if let Some(is_pinned) = menu.pinned {
+        let (pin_font, pin_tint, pin_label) = if is_pinned {
+            (solid(17.0), accent, "Unpin from Listen again")
+        } else {
+            (glyph(17.0), MUTED, "Pin to Listen again")
+        };
+        if menu_row(ui, icon::PUSH_PIN, pin_font, pin_tint, pin_label).clicked() {
+            choice = Some(Action::Pin(header.clone()));
+        }
+    }
+
+    if let Some(action) = choice {
+        cx.out.push(action);
+        close = true;
+    }
+    if close {
+        ui.close();
+    }
+}
+
+fn playlist_find_bar(ui: &mut Ui, key: Id) -> String {
+    let open_id = key.with("open");
+    let query_id = key.with("query");
+    let focus_id = key.with("focus");
+    let is_open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if !is_open {
+        return String::new();
+    }
+
+    let mut query = ui.data(|d| d.get_temp::<String>(query_id).unwrap_or_default());
+    let wants_focus = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
+    if wants_focus {
+        ui.data_mut(|d| d.insert_temp(focus_id, false));
+    }
+
+    let width = ui.available_width().min(420.0);
+    let (bar_rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    ui.painter().rect_filled(bar_rect, 18.0, veil(0.05));
+    ui.painter().rect_stroke(bar_rect, 18.0, Stroke::new(1.0_f32, veil(0.09)), StrokeKind::Inside);
+    ui.painter().text(
+        pos2(bar_rect.left() + 16.0, bar_rect.center().y),
+        Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        glyph(14.0),
+        MUTED,
+    );
+    let inner = Rect::from_min_max(
+        pos2(bar_rect.left() + 34.0, bar_rect.top()),
+        pos2(bar_rect.right() - 32.0, bar_rect.bottom()),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            let te = egui::TextEdit::singleline(&mut query)
+                .id(key.with("input"))
+                .frame(false)
+                .margin(Margin::ZERO)
+                .font(sans(13.0))
+                .text_color(TEXT)
+                .hint_text(RichText::new("Find in playlist...").color(FAINT))
+                .desired_width(inner.width());
+            let resp = ui.add(te);
+            if wants_focus {
+                resp.request_focus();
+            }
+            if resp.changed() {
+                ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
+            }
+            if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                ui.data_mut(|d| {
+                    d.insert_temp(query_id, String::new());
+                    d.insert_temp(open_id, false);
+                });
+                query.clear();
+            }
+        },
+    );
+    let close_rect = Rect::from_center_size(pos2(bar_rect.right() - 16.0, bar_rect.center().y), Vec2::splat(22.0));
+    let hint = if query.is_empty() { "Close search" } else { "Clear search" };
+    if icon_button(ui, close_rect, key.with("close"), icon::X, glyph(12.0), MUTED, hint).clicked() {
+        if query.is_empty() {
+            ui.data_mut(|d| d.insert_temp(open_id, false));
+        } else {
+            query.clear();
+            ui.data_mut(|d| d.insert_temp(query_id, String::new()));
+        }
+    }
+    query.trim().to_lowercase()
+}
+
+fn item_matches_query(item: &Item, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    item.title.to_lowercase().contains(query_lower)
+        || item.subtitle.to_lowercase().contains(query_lower)
+        || item.extra.to_lowercase().contains(query_lower)
+}
+
 fn hero(
     ui: &mut Ui,
     cx: &mut Cx,
@@ -3219,6 +3361,7 @@ fn hero(
     playable: bool,
     pinned: Option<bool>,
     mosaic: &[String],
+    menu: Option<HeroMenu<'_>>,
 ) -> bool {
     let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HERO_ART), Sense::hover());
@@ -3259,9 +3402,23 @@ fn hero(
         }
         at.x = slot.right() + 10.0;
     }
-    let share = Rect::from_min_size(at, Vec2::splat(42.0));
-    if symbol.is_none()
-        && icon_button(
+    if let Some(menu) = menu {
+        let more_slot = Rect::from_min_size(at, Vec2::splat(42.0));
+        let more_resp = icon_button(
+            ui,
+            more_slot,
+            ui.id().with("hero-more"),
+            icon::DOTS_THREE_VERTICAL,
+            glyph(19.0),
+            MUTED,
+            "More options",
+        );
+        egui::Popup::menu(&more_resp)
+            .gap(6.0)
+            .show(|ui| playlist_menu_actions(ui, cx, item, &menu));
+    } else if symbol.is_none() {
+        let share = Rect::from_min_size(at, Vec2::splat(42.0));
+        if icon_button(
             ui,
             share,
             ui.id().with("hero-share"),
@@ -3271,8 +3428,9 @@ fn hero(
             "Copy link",
         )
         .clicked()
-    {
-        cx.out.push(Action::Share(item.clone()));
+        {
+            cx.out.push(Action::Share(item.clone()));
+        }
     }
     bottom -= 60.0;
 
@@ -3366,7 +3524,7 @@ fn local(ui: &mut Ui, cx: &mut Cx, title: &str, symbol: &str, items: &[Item], em
         ..Item::default()
     };
     let play_row_end = pos2(ui.max_rect().right(), ui.cursor().top() + HERO_ART - 21.0);
-    if hero(ui, cx, &header, Some(symbol), !items.is_empty(), None, &[]) {
+    if hero(ui, cx, &header, Some(symbol), !items.is_empty(), None, &[], None) {
         cx.out.push(Action::Play(items.to_vec(), 0));
     }
     if clearable && !items.is_empty() && text_button(ui, play_row_end, ui.id().with("clear"), "Clear history").clicked() {
@@ -3820,7 +3978,14 @@ fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
         ..Item::default()
     };
     let play_row_end = pos2(ui.max_rect().right(), ui.cursor().top() + HERO_ART - 21.0);
-    if hero(ui, cx, &header, Some(icon::PLAYLIST), !pl.songs.is_empty(), None, &[]) {
+    let find_key = Id::new(("pl-find", &pl.id));
+    let menu = (!pl.songs.is_empty()).then_some(HeroMenu {
+        songs: &pl.songs,
+        find_key,
+        pinned: None,
+        allow_share: false,
+    });
+    if hero(ui, cx, &header, Some(icon::PLAYLIST), !pl.songs.is_empty(), None, &[], menu) {
         cx.out.push(Action::Play(pl.songs.clone(), 0));
     }
     let del_id = Id::new(("del-pl-confirm", &pl.id));
@@ -3841,7 +4006,9 @@ fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
     if confirm_step_clicked(ui, del_id, &del_resp, del_armed) {
         cx.out.push(Action::DeletePlaylist(pl.id.clone()));
     }
-    ui.add_space(28.0);
+    ui.add_space(16.0);
+    let find_query = playlist_find_bar(ui, find_key);
+    ui.add_space(12.0);
     if pl.songs.is_empty() {
         message(
             ui,
@@ -3849,15 +4016,35 @@ fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
             "Playlist is empty",
             "Right-click any track and choose 'Add to: <Playlist>' to build your mix.",
         );
-    }
-    for index in 0..pl.songs.len() {
-        track_row(ui, cx, &pl.songs, index, None);
+    } else if !find_query.is_empty() {
+        let filtered: Vec<Item> = pl
+            .songs
+            .iter()
+            .filter(|s| item_matches_query(s, &find_query))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            message(ui, icon::MAGNIFYING_GLASS, "No matching tracks", "Try a different keyword or clear the search.");
+        } else {
+            for index in 0..filtered.len() {
+                track_row(ui, cx, &filtered, index, None);
+            }
+        }
+    } else {
+        for index in 0..pl.songs.len() {
+            track_row(ui, cx, &pl.songs, index, None);
+        }
     }
 }
 
 fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], query: Option<&str>) {
     match load {
         Some(Load::Ready(page)) => {
+            let page_songs = page.songs();
+            let find_key = page
+                .header
+                .as_ref()
+                .map(|h| Id::new(("browse-find", h.browse_id.as_str())));
             if let Some(header) = &page.header {
                 let saved = pinned.iter().any(|item| item.browse_id == header.browse_id);
                 let playable = page.sections.iter().flat_map(|section| &section.items).any(Item::is_song);
@@ -3881,11 +4068,18 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], query: O
                         mosaic.clear();
                     }
                 }
-                if hero(ui, cx, header, None, playable, Some(saved), &mosaic) {
-                    cx.out.push(Action::Play(page.songs(), 0));
+                let menu = (playable && !header.is_artist).then(|| HeroMenu {
+                    songs: &page_songs,
+                    find_key: find_key.unwrap(),
+                    pinned: Some(saved),
+                    allow_share: true,
+                });
+                if hero(ui, cx, header, None, playable, Some(saved), &mosaic, menu) {
+                    cx.out.push(Action::Play(page_songs.clone(), 0));
                 }
                 ui.add_space(8.0);
             }
+            let find_query = find_key.map(|k| playlist_find_bar(ui, k)).unwrap_or_default();
             if let (true, Some(query)) = (page.sections.is_empty(), query) {
                 message(
                     ui,
@@ -3894,7 +4088,24 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], query: O
                     "Check the spelling or try fewer words.",
                 );
             }
+            let mut any_match = false;
             for (index, section) in page.sections.iter().enumerate() {
+                let filtered: Vec<Item>;
+                let section_items: &[Item] = if find_query.is_empty() {
+                    &section.items
+                } else {
+                    filtered = section
+                        .items
+                        .iter()
+                        .filter(|item| item_matches_query(item, &find_query))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        continue;
+                    }
+                    &filtered
+                };
+                any_match = true;
                 ui.add_space(if index == 0 && page.header.is_none() { 4.0 } else { 30.0 });
                 let numbered = section.layout == Layout::Tracks
                     && page
@@ -3902,7 +4113,11 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], query: O
                         .as_ref()
                         .is_some_and(|header| !header.is_artist && section.items.iter().all(|item| item.thumb == header.thumb));
                 let id = ui.id().with(index);
-                section_view(ui, cx, &section.title, section.layout, &section.items, id, numbered);
+                section_view(ui, cx, &section.title, section.layout, section_items, id, numbered);
+            }
+            if !find_query.is_empty() && !any_match {
+                ui.add_space(16.0);
+                message(ui, icon::MAGNIFYING_GLASS, "No matching tracks", "Try a different keyword or clear the search.");
             }
             if page.partial {
                 ui.add_space(30.0);
@@ -10901,6 +11116,32 @@ fn stats_view(
     }
 }
 
+fn sidebar_item_subtitle<'a>(item: &'a Item, account_name: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if item.is_artist {
+        return std::borrow::Cow::Borrowed("Artist");
+    }
+    let sub = item.subtitle.trim();
+    if let Some(acct) = account_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if sub.eq_ignore_ascii_case(acct) {
+            return std::borrow::Cow::Borrowed("Playlist");
+        }
+        if sub.len() > acct.len() && sub.get(..acct.len()).is_some_and(|p| p.eq_ignore_ascii_case(acct)) {
+            let tail = sub[acct.len()..].trim_start();
+            for sep in ["•", "·", "-", "|"] {
+                if let Some(rest) = tail.strip_prefix(sep) {
+                    let clean = rest.trim();
+                    return if clean.is_empty() {
+                        std::borrow::Cow::Borrowed("Playlist")
+                    } else {
+                        std::borrow::Cow::Borrowed(clean)
+                    };
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(sub)
+}
+
 fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     let area = ui.max_rect();
     let is_light = app.saved.theme_mode == ThemeMode::Light;
@@ -11155,6 +11396,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
         }
 
         // Pinned and library items
+        let account_name = app.saved.account.as_ref().map(|a| a.name.as_str());
         let pinned = &app.saved.pinned;
         let own = app
             .library
@@ -11175,7 +11417,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
             let art = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
             artwork(ui, &app.art, &item.thumb, art, if item.is_artist { 20.0 } else { 5.0 });
             let (left, width) = (art.right() + 12.0, rect.right() - art.right() - 22.0);
-            let kind = if item.is_artist { "Artist" } else { item.subtitle.as_str() };
+            let kind = sidebar_item_subtitle(item, account_name);
             label(
                 ui,
                 pos2(left, rect.center().y - 9.0),
@@ -11189,7 +11431,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
                 ui,
                 pos2(left, rect.center().y + 9.0),
                 Align2::LEFT_CENTER,
-                kind,
+                kind.as_ref(),
                 sans(12.5),
                 MUTED,
                 width,

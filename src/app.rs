@@ -1550,6 +1550,9 @@ fn share_link(item: &Item) -> String {
         return format!("https://music.youtube.com/watch?v={}", item.video_id);
     }
     if !item.browse_id.is_empty() {
+        if let Some(list_id) = item.browse_id.strip_prefix("VL") {
+            return format!("https://music.youtube.com/playlist?list={list_id}");
+        }
         return format!("https://music.youtube.com/browse/{}", item.browse_id);
     }
     if !item.artist_id.is_empty() {
@@ -1568,9 +1571,12 @@ pub enum Action {
     Forward,
     Reload,
     Play(Vec<Item>, usize),
+    ShufflePlay(Vec<Item>),
     Jump(usize),
     PlayNext(Item),
+    PlayNextBatch(Vec<Item>),
     Enqueue(Item),
+    EnqueueBatch(Vec<Item>),
     Remove(usize),
     Toggle,
     Next,
@@ -3381,6 +3387,19 @@ impl App {
                 self.play(items, index);
                 self.growing = growing;
             }
+            Action::ShufflePlay(mut items) => {
+                items.retain(Item::is_song);
+                if items.is_empty() {
+                    return;
+                }
+                self.saved.shuffle = true;
+                let pick = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| (d.subsec_nanos() as usize) % items.len());
+                let growing = self.growing_list(&items);
+                self.play(items, pick);
+                self.growing = growing;
+            }
             Action::Jump(index) => self.play_index(index),
             Action::PlayNext(item) => {
                 let at = self.saved.current.map_or(0, |current| current + 1).min(self.saved.queue.len());
@@ -3390,12 +3409,39 @@ impl App {
                     self.play_index(0);
                 }
             }
+            Action::PlayNextBatch(mut items) => {
+                items.retain(Item::is_song);
+                if items.is_empty() {
+                    return;
+                }
+                let count = items.len();
+                let at = self.saved.current.map_or(0, |current| current + 1).min(self.saved.queue.len());
+                self.curated = true;
+                self.saved.queue.splice(at..at, items);
+                if self.saved.current.is_none() {
+                    self.play_index(0);
+                }
+                self.notify(format!("Playing {count} {} next", if count == 1 { "song" } else { "songs" }));
+            }
             Action::Enqueue(item) => {
                 self.curated = true;
                 self.saved.queue.push(item);
                 if self.saved.current.is_none() {
                     self.play_index(0);
                 }
+            }
+            Action::EnqueueBatch(mut items) => {
+                items.retain(Item::is_song);
+                if items.is_empty() {
+                    return;
+                }
+                let count = items.len();
+                self.curated = true;
+                self.saved.queue.extend(items);
+                if self.saved.current.is_none() {
+                    self.play_index(0);
+                }
+                self.notify(format!("Added {count} {} to queue", if count == 1 { "song" } else { "songs" }));
             }
             Action::Remove(index) => {
                 if index < self.saved.queue.len() && self.saved.current != Some(index) {
