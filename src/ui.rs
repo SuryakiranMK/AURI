@@ -5567,22 +5567,26 @@ fn render_discord_preview(ui: &mut Ui, app: &App, out: &mut Vec<Action>, w: f32)
                 ui.painter().text(b_rect.center(), Align2::CENTER_CENTER, label_text, medium(11.0), Color32::WHITE);
             };
             if !app.saved.discord_hide_details {
-                if app.saved.discord_button1 != crate::app::DiscordButtonOption::None {
-                    let b_label = if app.saved.discord_button1 == crate::app::DiscordButtonOption::GetApp {
-                        format!("Get {}", app_name_display)
-                    } else {
-                        app.saved.discord_button1.label().to_string()
-                    };
-                    draw_btn(&b_label, btn_y);
-                    btn_y += 28.0;
-                }
-                if app.saved.discord_button2 != crate::app::DiscordButtonOption::None {
-                    let b_label = if app.saved.discord_button2 == crate::app::DiscordButtonOption::GetApp {
-                        format!("Get {}", app_name_display)
-                    } else {
-                        app.saved.discord_button2.label().to_string()
-                    };
-                    draw_btn(&b_label, btn_y);
+                if app.sync_mode != crate::sync::SyncMode::Disconnected {
+                    draw_btn("Ask to Join / Join Listen Together", btn_y);
+                } else {
+                    if app.saved.discord_button1 != crate::app::DiscordButtonOption::None {
+                        let b_label = if app.saved.discord_button1 == crate::app::DiscordButtonOption::GetApp {
+                            format!("Get {}", app_name_display)
+                        } else {
+                            app.saved.discord_button1.label().to_string()
+                        };
+                        draw_btn(&b_label, btn_y);
+                        btn_y += 28.0;
+                    }
+                    if app.saved.discord_button2 != crate::app::DiscordButtonOption::None {
+                        let b_label = if app.saved.discord_button2 == crate::app::DiscordButtonOption::GetApp {
+                            format!("Get {}", app_name_display)
+                        } else {
+                            app.saved.discord_button2.label().to_string()
+                        };
+                        draw_btn(&b_label, btn_y);
+                    }
                 }
             }
 
@@ -5720,6 +5724,22 @@ fn render_discord_controls(ui: &mut Ui, app: &App, out: &mut Vec<Action>, w: f32
                 ],
             ) {
                 out.push(Action::SetDiscordStatusText(st));
+            }
+
+            if app.saved.discord_status_text == crate::app::DiscordStatusField::Custom {
+                if let Some(custom) = input_row(
+                    ui,
+                    "disc-custom-status",
+                    icon::TEXT_T,
+                    "Custom status text",
+                    "Shown as \"Listening to <text>\" in member lists.",
+                    "Vibing on AURI",
+                    false,
+                    200.0,
+                    &app.saved.discord_name,
+                ) {
+                    out.push(Action::SetDiscordCustomStatus(custom));
+                }
             }
 
             if let Some(name) = input_row(

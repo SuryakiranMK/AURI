@@ -1764,6 +1764,7 @@ pub enum Action {
     SetDiscordShowWhenPaused(bool),
     SetDiscordHideDetails(bool),
     SetDiscordStatusText(DiscordStatusField),
+    SetDiscordCustomStatus(String),
     SetDiscordAppName(String),
     SetDiscordAlbumArt(bool),
     SetDiscordProviderBadge(bool),
@@ -4606,6 +4607,7 @@ impl App {
                 self.saved.discord_show_when_paused = false;
                 self.saved.discord_hide_details = false;
                 self.saved.discord_status_text = DiscordStatusField::Line2Artist;
+                self.saved.discord_name = String::new();
                 self.saved.discord_app_name = String::new();
                 self.saved.discord_line1 = DiscordLineContent::Title;
                 self.saved.discord_line2 = DiscordLineContent::Artist;
@@ -4623,6 +4625,7 @@ impl App {
             Action::SetDiscordShowWhenPaused(val) => self.saved.discord_show_when_paused = val,
             Action::SetDiscordHideDetails(val) => self.saved.discord_hide_details = val,
             Action::SetDiscordStatusText(st) => self.saved.discord_status_text = st,
+            Action::SetDiscordCustomStatus(name) => self.saved.discord_name = name,
             Action::SetDiscordAppName(name) => self.saved.discord_app_name = name,
             Action::SetDiscordAlbumArt(val) => self.saved.discord_album_art = val,
             Action::SetDiscordProviderBadge(val) => self.saved.discord_provider_badge = val,
@@ -5040,8 +5043,8 @@ impl eframe::App for App {
         }
 
         let item = self.saved.current.and_then(|current| self.saved.queue.get(current)).cloned();
-        let playing = item.is_some() && !self.player.paused() && self.saved.history_enabled;
-        if playing {
+        let playing = item.is_some() && !self.player.paused();
+        if playing && self.saved.history_enabled {
             let now = std::time::Instant::now();
             if let Some(prev) = self.last_listen_tick {
                 let delta = now.duration_since(prev).as_millis() as u64;
