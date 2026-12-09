@@ -252,6 +252,7 @@ pub fn install(ctx: &egui::Context) {
             ("thai", "ThonburiUI.ttc"),
             ("indic", "Kohinoor.ttc"),
             ("symbols", "Apple Symbols.ttf"),
+            ("emoji", "Apple Color Emoji.ttc"),
         ]
     } else {
         &[
@@ -263,6 +264,7 @@ pub fn install(ctx: &egui::Context) {
             ("indic", "Nirmala.ttc"),
             ("indic-legacy", "Nirmala.ttf"),
             ("symbols", "seguisym.ttf"),
+            ("emoji", "seguiemj.ttf"),
         ]
     };
     for &(name, file) in system {
@@ -278,14 +280,15 @@ pub fn install(ctx: &egui::Context) {
     let stack = |own: [&str; 2], system: &str| -> Vec<String> {
         let fallbacks = [
             system,
-            "NotoEmoji-Regular",
-            "emoji-icon-font",
             "yahei",
             "malgun",
             "thai",
             "indic",
             "indic-legacy",
             "symbols",
+            "emoji",
+            "NotoEmoji-Regular",
+            "emoji-icon-font",
             "Ubuntu-Light",
         ];
         own.into_iter()
@@ -2102,20 +2105,25 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
 }
 
 fn fit(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize) -> Arc<Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = TextWrapping {
-        max_width: width.max(1.0),
-        max_rows: rows,
-        break_anywhere: rows == 1,
-        overflow_character: Some('…'),
-    };
-    ui.painter().layout_job(job)
+    crate::emoji::layout_text(
+        ui,
+        text,
+        font,
+        color,
+        Align::LEFT,
+        TextWrapping {
+            max_width: width.max(1.0),
+            max_rows: rows,
+            break_anywhere: rows == 1,
+            overflow_character: Some('…'),
+        },
+    )
 }
 
 fn label(ui: &Ui, at: Pos2, anchor: Align2, text: &str, font: FontId, color: Color32, width: f32) -> Rect {
     let galley = fit(ui, text, font, color, width, 1);
     let rect = anchor.anchor_size(at, galley.size());
-    ui.painter().galley(rect.min, galley, color);
+    crate::emoji::paint_galley(ui.painter(), rect.min, galley, color, text);
     rect
 }
 
@@ -2143,17 +2151,24 @@ fn artist_links(ui: &Ui, out: &mut Vec<Action>, item: &Item, id: Id, origin: Pos
         return;
     }
     for (index, (chars, browse_id)) in artist_spans(item).into_iter().enumerate() {
+        let start = crate::emoji::compacted_char_index(&item.subtitle, chars.start);
+        let end = crate::emoji::compacted_char_index(&item.subtitle, chars.end);
         let edge = |at: usize| galley.pos_from_cursor(CCursor::new(at));
-        let rect = Rect::from_min_max(edge(chars.start).min, edge(chars.end).max).translate(origin.to_vec2() + galley.rect.min.to_vec2());
+        let rect = Rect::from_min_max(edge(start).min, edge(end).max).translate(origin.to_vec2() + galley.rect.min.to_vec2());
         if rect.width() < 1.0 {
             continue;
         }
         let response = ui.interact(rect, id.with(index), Sense::click());
         let hover = hover_of(ui, &response);
         if hover > 0.0 {
-            ui.painter()
-                .with_clip_rect(rect)
-                .galley_with_override_text_color(origin, galley.clone(), MUTED.lerp_to_gamma(TEXT, hover));
+            let clipped = ui.painter().with_clip_rect(rect);
+            crate::emoji::paint_galley_override(
+                &clipped,
+                origin,
+                galley.clone(),
+                MUTED.lerp_to_gamma(TEXT, hover),
+                &item.subtitle,
+            );
             let line = Stroke::new(1.0_f32, TEXT.gamma_multiply(hover));
             ui.painter().hline(rect.x_range(), rect.bottom() - 1.0, line);
         }
@@ -2167,7 +2182,7 @@ fn artist_links(ui: &Ui, out: &mut Vec<Action>, item: &Item, id: Id, origin: Pos
 fn byline(ui: &Ui, out: &mut Vec<Action>, item: &Item, id: Id, at: Pos2, font: FontId, width: f32) -> Rect {
     let galley = fit(ui, &item.subtitle, font, MUTED, width, 1);
     let rect = Align2::LEFT_CENTER.anchor_size(at, galley.size());
-    ui.painter().galley(rect.min, galley.clone(), MUTED);
+    crate::emoji::paint_galley(ui.painter(), rect.min, galley.clone(), MUTED, &item.subtitle);
     artist_links(ui, out, item, id, rect.min, &galley);
     rect
 }
@@ -2175,7 +2190,7 @@ fn byline(ui: &Ui, out: &mut Vec<Action>, item: &Item, id: Id, at: Pos2, font: F
 fn paragraph(ui: &mut Ui, text: &str, font: FontId, color: Color32, rows: usize) {
     let galley = fit(ui, text, font, color, ui.available_width(), rows);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
-    ui.painter().galley(rect.min, galley, color);
+    crate::emoji::paint_galley(ui.painter(), rect.min, galley, color, text);
 }
 
 fn eyebrow(ui: &mut Ui, text: &str, inset: f32) {
@@ -2233,8 +2248,13 @@ fn text_button(ui: &Ui, right_center: Pos2, id: Id, text: &str) -> Response {
     let response = ui.interact(slot, id, Sense::click());
     let hover = hover_of(ui, &response);
     ui.painter().rect_filled(slot, 14.0, veil(0.07 * hover));
-    ui.painter()
-        .galley_with_override_text_color(slot.shrink2(vec2(10.0, 6.0)).min, galley, MUTED.lerp_to_gamma(TEXT, hover));
+    crate::emoji::paint_galley_override(
+        ui.painter(),
+        slot.shrink2(vec2(10.0, 6.0)).min,
+        galley,
+        MUTED.lerp_to_gamma(TEXT, hover),
+        text,
+    );
     describe(&response, text);
     response
 }
@@ -2266,8 +2286,13 @@ fn pill(ui: &Ui, at: Pos2, id: Id, symbol: &str, text: &str, primary: bool) -> R
         solid(16.0),
         ink,
     );
-    ui.painter()
-        .galley(pos2(rect.left() + 42.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+    crate::emoji::paint_galley(
+        ui.painter(),
+        pos2(rect.left() + 42.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+        text,
+    );
     describe(&response, text);
     response
 }
@@ -3446,7 +3471,7 @@ fn hero(
         _ => 38.0,
     };
     let title = fit(ui, &item.title, display(size), TEXT, width, 2);
-    ui.painter().galley(pos2(left, bottom - title.size().y), title, TEXT);
+    crate::emoji::paint_galley(ui.painter(), pos2(left, bottom - title.size().y), title, TEXT, &item.title);
     play_clicked
 }
 
@@ -11589,7 +11614,7 @@ fn sign_in_dialog(app: &mut App, ctx: &egui::Context, out: &mut Vec<Action>) {
                         .color(pal_color)
                         .paint_at(ui, Rect::from_min_size(row.min + vec2(0.0, 1.0), Vec2::splat(16.0)));
                 }
-                ui.painter().galley(row.min + vec2(indent, 0.0), status, TEXT);
+                crate::emoji::paint_galley(ui.painter(), row.min + vec2(indent, 0.0), status, TEXT, &sign_in.status);
             }
             ui.add_space(20.0);
             paragraph(ui, crate::auth::SESSION_KEPT, sans(12.0), FAINT, 2);
@@ -12165,8 +12190,13 @@ fn underline_tab(ui: &Ui, at: Pos2, id: Id, text: &str, active: bool, accent: Co
     let response = ui.interact(rect, id, Sense::click());
     let hover = hover_of(ui, &response);
     let ink = if active { Color32::WHITE } else { MUTED.lerp_to_gamma(TEXT, hover) };
-    ui.painter()
-        .galley_with_override_text_color(rect.center() - galley.size() / 2.0 - vec2(0.0, 1.0), galley, ink);
+    crate::emoji::paint_galley_override(
+        ui.painter(),
+        rect.center() - galley.size() / 2.0 - vec2(0.0, 1.0),
+        galley,
+        ink,
+        text,
+    );
     if active {
         let bar_rect = Rect::from_min_max(
             pos2(rect.left() + pad_x * 0.5, rect.bottom() - 2.0),
@@ -12261,7 +12291,7 @@ fn queue_panel(app: &App, ui: &mut Ui, out: &mut Vec<Action>) {
             let title = fit(ui, &item.title, bold(15.5), TEXT, head.right() - left, 2);
             let top = head.center().y - (title.size().y + 22.0) / 2.0;
             let below = pos2(left, top + title.size().y + 12.0);
-            ui.painter().galley(pos2(left, top), title, TEXT);
+            crate::emoji::paint_galley(ui.painter(), pos2(left, top), title, TEXT, &item.title);
             byline(ui, out, item, Id::new("queue-artist"), below, sans(13.0), head.right() - left);
             ui.add_space(26.0);
             queue_rows(app, ui, true, out);
@@ -12976,15 +13006,19 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     let side = (stage.width() - 96.0).min(stage.height() - 230.0).clamp(120.0, STAGE_ART);
 
     let centered = |text: &str, font: FontId, color: Color32, rows: usize| {
-        let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-        job.halign = Align::Center;
-        job.wrap = TextWrapping {
-            max_width: (stage.width() - 64.0).min(side.max(440.0)),
-            max_rows: rows,
-            break_anywhere: false,
-            overflow_character: Some('…'),
-        };
-        ui.painter().layout_job(job)
+        crate::emoji::layout_text(
+            ui,
+            text,
+            font,
+            color,
+            Align::Center,
+            TextWrapping {
+                max_width: (stage.width() - 64.0).min(side.max(440.0)),
+                max_rows: rows,
+                break_anywhere: false,
+                overflow_character: Some('…'),
+            },
+        )
     };
     let size = match item.title.chars().count() {
         0..=18 => 48.0,
@@ -13006,9 +13040,9 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     artwork(ui, &app.art, cover, art, 18.0);
     let below = art.bottom() + 28.0;
     let lower = below + title.size().y + 8.0;
-    ui.painter().galley(pos2(stage.center().x, below), title, TEXT);
+    crate::emoji::paint_galley(ui.painter(), pos2(stage.center().x, below), title, TEXT, &item.title);
     let origin = pos2(stage.center().x, lower);
-    ui.painter().galley(origin, artist.clone(), MUTED);
+    crate::emoji::paint_galley(ui.painter(), origin, artist.clone(), MUTED, &item.subtitle);
     artist_links(ui, out, item, Id::new("stage-artist"), origin, &artist);
 
     // Open borderless right stage area (Reference 1: no boxed dark container)
@@ -13609,8 +13643,13 @@ fn notice(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
             let height = (text.size().y + 24.0).max(44.0);
             let (toast, _) = ui.allocate_exact_size(vec2(20.0 + text.size().x + button_width + 20.0, height), Sense::hover());
             ui.painter().rect_filled(toast, 22.0, TEXT);
-            ui.painter()
-                .galley(pos2(toast.left() + 20.0, toast.center().y - text.size().y / 2.0), text, PANEL);
+            crate::emoji::paint_galley(
+                ui.painter(),
+                pos2(toast.left() + 20.0, toast.center().y - text.size().y / 2.0),
+                text,
+                PANEL,
+                &notice.text,
+            );
             let (Some(name), Some((hint, action))) = (button, &notice.action) else {
                 return;
             };
@@ -13623,8 +13662,7 @@ fn notice(app: &App, ctx: &egui::Context, out: &mut Vec<Action>) {
             let accent = ui.ctx().data(|d| d.get_temp(Id::new("app-theme-accent"))).unwrap_or(ACCENT);
             ui.painter().rect_filled(slot, 15.0, PANEL.lerp_to_gamma(accent, hover));
             let ink = TEXT.lerp_to_gamma(ON_ACCENT, hover);
-            ui.painter()
-                .galley_with_override_text_color(slot.center() - name.size() / 2.0, name, ink);
+            crate::emoji::paint_galley_override(ui.painter(), slot.center() - name.size() / 2.0, name, ink, hint);
             describe(&response, hint);
             if response.clicked() {
                 out.push(action.clone());

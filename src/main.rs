@@ -6,6 +6,7 @@ mod auth;
 mod cache;
 mod discord;
 mod dsp;
+mod emoji;
 mod hotkeys;
 mod logger;
 mod media;
