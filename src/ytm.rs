@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MUSIC_API: &str = "https://music.youtube.com/youtubei/v1/";
+const MUSIC_VISITOR_API: &str = "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const PLAYER_API: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const VISITOR_API: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const LANGUAGE: &str = "en";
@@ -180,6 +181,7 @@ impl Clients {
 pub struct Client {
     pub agent: ureq::Agent,
     visitor: Mutex<String>,
+    player_visitor: Mutex<String>,
     session: Mutex<Option<String>>,
     page: Mutex<String>,
     expired: AtomicBool,
@@ -199,6 +201,7 @@ impl Client {
         Self {
             agent,
             visitor: Mutex::new(visitor),
+            player_visitor: Mutex::new(String::new()),
             session: Mutex::new(None),
             page: Mutex::default(),
             expired: AtomicBool::new(false),
@@ -245,6 +248,10 @@ impl Client {
 
     pub fn player_agent(&self) -> String {
         self.clients.lock().unwrap().player.user_agent.clone()
+    }
+
+    pub fn reset_player_visitor(&self) {
+        self.player_visitor.lock().unwrap().clear();
     }
 
     pub fn visitor(&self) -> String {
@@ -652,8 +659,8 @@ impl Client {
         crate::log_stream!("YTM", "Resolving stream for video_id={video_id} (low_quality={low})");
         let mut response = self.player(video_id)?;
         if audio_with_quality(&response, low).is_none() {
-            crate::log_warn!("YTM", "No audio stream returned with current visitor data for {video_id}. Resetting visitor...");
-            self.visitor.lock().unwrap().clear();
+            crate::log_warn!("YTM", "No audio stream returned with current player visitor data for {video_id}. Resetting player visitor...");
+            self.reset_player_visitor();
             response = self.player(video_id)?;
         }
         if audio_with_quality(&response, low).is_none() && self.refresh_clients() {
@@ -689,7 +696,7 @@ impl Client {
     }
 
     fn player(&self, video_id: &str) -> Result<Value, String> {
-        let visitor = self.ensure_visitor()?;
+        let visitor = self.ensure_player_visitor()?;
         let (mut client, id, user_agent) = {
             let player = &self.clients.lock().unwrap().player;
             (player.client.clone(), player.id.clone(), player.user_agent.clone())
@@ -719,7 +726,7 @@ impl Client {
             }
             Err(error) => return Err(describe(error)),
         };
-        self.update_visitor(&response_val);
+        self.update_player_visitor(&response_val);
         Ok(response_val)
     }
 
@@ -735,6 +742,42 @@ impl Client {
         }
     }
 
+    fn update_player_visitor(&self, response: &Value) {
+        if let Some(visitor) = response["responseContext"]["visitorData"].as_str() {
+            if !visitor.is_empty() {
+                let mut known = self.player_visitor.lock().unwrap();
+                if *known != visitor {
+                    *known = visitor.to_owned();
+                }
+            }
+        }
+    }
+
+    fn ensure_player_visitor(&self) -> Result<String, String> {
+        let known = self.player_visitor.lock().unwrap().clone();
+        if !known.is_empty() {
+            return Ok(known);
+        }
+        let version = self.clients.lock().unwrap().remix_version.clone();
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": version,
+                    "hl": LANGUAGE
+                }
+            }
+        });
+        let response = send(self.agent.post(MUSIC_VISITOR_API), body)?;
+        let visitor = response["responseContext"]["visitorData"]
+            .as_str()
+            .ok_or("YouTube Music did not issue a visitor id")?
+            .to_owned();
+        *self.player_visitor.lock().unwrap() = visitor.clone();
+        Ok(visitor)
+    }
+
+    #[allow(dead_code)]
     fn ensure_visitor(&self) -> Result<String, String> {
         let known = self.visitor();
         if !known.is_empty() {

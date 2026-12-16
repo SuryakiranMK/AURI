@@ -228,6 +228,9 @@ impl Fetch {
                 }
                 Err(err) => {
                     crate::log_error!("Fetch", "Chunk {from}-{to} fetch ERROR for {}: {:?}", self.video_id, err);
+                    if matches!(err, ureq::Error::Status(403, _)) {
+                        self.yt.reset_player_visitor();
+                    }
                     if let Ok(stream) = self.yt.stream(&self.video_id) {
                         current_url = stream.url;
                         crate::log_warn!("Fetch", "Refreshed stream URL for {}", self.video_id);
@@ -241,7 +244,8 @@ impl Fetch {
             }
             stalls += 1;
             crate::log_warn!("Fetch", "Chunk {from}-{to} stall #{stalls}/{MAX_STALLS} for {}", self.video_id);
-            if stalls >= MAX_STALLS {
+            let fail_early = at == 0 && stalls >= 4;
+            if stalls >= MAX_STALLS || fail_early {
                 crate::log_error!("Fetch", "Max stalls reached for {}, aborting fetch", self.video_id);
                 if let Some(f) = cache_writer.take() {
                     drop(f);

@@ -1413,6 +1413,9 @@ fn process_download_job(
                     if e == "Cancelled" {
                         return Err(e);
                     }
+                    if e.contains("403") {
+                        yt.reset_player_visitor();
+                    }
                     last_err = e;
                 }
             }
