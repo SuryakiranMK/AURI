@@ -10,6 +10,7 @@ mod emoji;
 mod hotkeys;
 mod logger;
 mod media;
+mod offline;
 mod opus;
 mod player;
 mod sync;

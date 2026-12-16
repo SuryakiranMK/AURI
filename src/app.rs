@@ -513,6 +513,7 @@ pub enum Route {
     Search(String),
     Browse(String),
     Liked,
+    Offline,
     #[allow(dead_code)]
     Recent,
     Stats,
@@ -1220,6 +1221,10 @@ pub struct Saved {
     pub artwork_bg_opacity: f32,
     #[serde(default = "default_artwork_bg_blur")]
     pub artwork_bg_blur: f32,
+    #[serde(default)]
+    pub download_quality_low: bool,
+    #[serde(default)]
+    pub manual_offline_mode: bool,
 }
 
 fn default_artwork_bg_opacity() -> f32 {
@@ -1428,6 +1433,8 @@ impl Default for Saved {
             theme_base: ThemeBase::DarkObsidian,
             ambient_glow: true,
             theme_mode: ThemeMode::Dark,
+            download_quality_low: false,
+            manual_offline_mode: false,
             theme_preset: ThemePreset::Default,
             corner_roundness: 12.0,
             background_tint_shade: 0.0,
@@ -1656,6 +1663,24 @@ pub enum Action {
     PromptCreatePlaylistWithSongs(Vec<Item>),
     CancelCreatePlaylist,
     DownloadSong(Item),
+    DownloadPlaylist {
+        id: String,
+        title: String,
+        author: String,
+        art_url: String,
+        is_album: bool,
+        items: Vec<Item>,
+    },
+    RemoveOfflineTrack(String),
+    RemoveOfflinePlaylist(String),
+    CancelDownloads,
+    ClearAllDownloads,
+    ImportLocalFolder,
+    ImportLocalFiles,
+    RescanLocalLibrary,
+    RemoveLocalFolder(String),
+    ToggleOfflineMode(bool),
+    SetDownloadQualityLow(bool),
     SetMiniBackground(MiniBackground),
     SetMiniGrain(bool),
     SetMiniGrainStrength(f32),
@@ -1815,17 +1840,10 @@ pub enum Event {
     Discord(bool),
     Toast(String),
     StorageDir(String),
-    DownloadProgress { video_id: String, title: String, percent: f32 },
-    DownloadDone { title: String, error: Option<String> },
     SyncPacket(crate::sync::SyncPacket),
     Suggestions { query: String, list: Vec<String> },
-}
-
-#[derive(Clone, Debug)]
-pub struct DownloadState {
-    pub video_id: String,
-    pub title: String,
-    pub percent: f32,
+    NetStatus(bool),
+    LocalLibraryScanned(usize),
 }
 
 pub struct PendingPlay {
@@ -1892,8 +1910,6 @@ pub struct App {
     pub new_playlist_name: String,
     pub creating_playlist: bool,
     pub playlist_add_songs: Vec<Item>,
-    pub download_queue: std::collections::VecDeque<Item>,
-    pub download_active: Option<DownloadState>,
     pub sync: Option<crate::sync::SyncSession>,
     pub sync_mode: crate::sync::SyncMode,
     pub sync_room: String,
@@ -1950,6 +1966,14 @@ pub struct App {
     pub release_history: Vec<ReleaseHistoryItem>,
     pub release_history_loading: bool,
     pub release_history_loaded: bool,
+    pub download_manager: crate::offline::DownloadManager,
+    pub download_quality_atomic: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    pub lyrics_lrclib_atomic: Arc<AtomicBool>,
+    pub lyrics_latin_atomic: Arc<AtomicBool>,
+    pub auto_offline: bool,
+    pub last_net_probe: Instant,
+    pub net_probe_inflight: bool,
     restart: Option<PathBuf>,
 }
 
@@ -2041,6 +2065,19 @@ impl App {
                 tray_ctx.request_repaint();
             }));
         }
+        let download_quality_atomic = Arc::new(AtomicBool::new(saved.download_quality_low));
+        let lyrics_lrclib_atomic = Arc::new(AtomicBool::new(false));
+        let lyrics_latin_atomic = Arc::new(AtomicBool::new(saved.lyrics_romanized));
+        let download_manager = crate::offline::DownloadManager::start(
+            yt.clone(),
+            yt.agent.clone(),
+            ctx.clone(),
+            download_quality_atomic.clone(),
+            lyrics_lrclib_atomic.clone(),
+            lyrics_latin_atomic.clone(),
+        );
+        crate::offline::set_offline_mode(saved.manual_offline_mode);
+
         let mut app = Self {
             art: Art::new(ctx.clone(), yt.agent.clone()),
             ctx: ctx.clone(),
@@ -2095,8 +2132,6 @@ impl App {
             new_playlist_name: String::new(),
             creating_playlist: false,
             playlist_add_songs: Vec::new(),
-            download_queue: std::collections::VecDeque::new(),
-            download_active: None,
             sync: {
                 let (sync_sender, sync_ctx) = (sender.clone(), ctx.clone());
                 Some(crate::sync::SyncSession::new(move |pkt| {
@@ -2147,8 +2182,26 @@ impl App {
             consecutive_skips: 0,
             audio_devices: crate::player::available_output_devices(),
             last_device_scan: Instant::now(),
+            download_manager,
+            download_quality_atomic,
+            lyrics_lrclib_atomic,
+            lyrics_latin_atomic,
+            auto_offline: false,
+            last_net_probe: Instant::now(),
+            net_probe_inflight: false,
             restart: None,
         };
+        if !crate::offline::snapshot_local_folders().is_empty()
+            || !crate::offline::snapshot_tracks().is_empty()
+        {
+            let sender_scan = app.sender.clone();
+            let ctx_scan = app.ctx.clone();
+            std::thread::spawn(move || {
+                let count = crate::offline::rescan_local_library();
+                let _ = sender_scan.send(Event::LocalLibraryScanned(count));
+                ctx_scan.request_repaint();
+            });
+        }
         if let Some(target) = &app.saved.audio_device {
             app.player.set_target_device(Some(target.clone()));
         }
@@ -2182,10 +2235,13 @@ impl App {
         }
         app.restart_hotkeys();
         app.load_library();
-        app.background(|yt| {
-            yt.refresh_clients();
-            fetch_latest_release(&yt.agent)
-        });
+        if !app.saved.manual_offline_mode {
+            app.probe_connectivity();
+            app.background(|yt| {
+                yt.refresh_clients();
+                fetch_latest_release(&yt.agent)
+            });
+        }
         app
     }
 
@@ -2256,87 +2312,6 @@ impl App {
         });
     }
 
-    fn start_next_download(&mut self) {
-        if self.download_active.is_some() {
-            return;
-        }
-        let Some(item) = self.download_queue.pop_front() else {
-            return;
-        };
-        self.download_active = Some(DownloadState {
-            video_id: item.video_id.clone(),
-            title: item.title.clone(),
-            percent: 0.0,
-        });
-        let yt = self.yt.clone();
-        let dir = PathBuf::from(&self.saved.storage_dir).join("downloads");
-        let sender = self.sender.clone();
-        let ctx = self.ctx.clone();
-        let title = item.title.clone();
-        let artist = item.subtitle.clone();
-        let video_id = item.video_id.clone();
-
-        std::thread::spawn(move || {
-            let _ = std::fs::create_dir_all(&dir);
-            let run_dl = || -> Result<(), String> {
-                let stream = yt.stream(&video_id).map_err(|e| format!("Stream error: {e}"))?;
-                let ext = if stream.opus { "opus" } else { "m4a" };
-                let safe_name: String = format!("{} - {}", title, artist)
-                    .chars()
-                    .map(|c| match c {
-                        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                        _ => c,
-                    })
-                    .collect();
-                let safe_name = safe_name.trim();
-                let file_path = dir.join(format!("{}.{}", safe_name, ext));
-                let response = yt.agent.get(&stream.url).call().map_err(|e| format!("Network error: {e}"))?;
-                let total_bytes: u64 = response
-                    .header("Content-Length")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                let mut reader = response.into_reader();
-                let mut file = std::fs::File::create(&file_path).map_err(|e| format!("File error: {e}"))?;
-
-                let mut buffer = [0u8; 32768];
-                let mut downloaded = 0u64;
-                let mut last_pct = 0.0f32;
-                loop {
-                    use std::io::Read;
-                    let n = reader.read(&mut buffer).map_err(|e| format!("Read error: {e}"))?;
-                    if n == 0 {
-                        break;
-                    }
-                    use std::io::Write;
-                    file.write_all(&buffer[..n]).map_err(|e| format!("Write error: {e}"))?;
-                    downloaded += n as u64;
-                    let pct = if total_bytes > 0 {
-                        (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    if (pct - last_pct).abs() >= 0.02 || pct >= 0.99 {
-                        last_pct = pct;
-                        let _ = sender.send(Event::DownloadProgress {
-                            video_id: video_id.clone(),
-                            title: title.clone(),
-                            percent: pct,
-                        });
-                        ctx.request_repaint();
-                    }
-                }
-                Ok(())
-            };
-
-            let err = run_dl().err();
-            let _ = sender.send(Event::DownloadDone {
-                title,
-                error: err,
-            });
-            ctx.request_repaint();
-        });
-    }
-
     fn lyrics_wanted(&self) -> bool {
         self.expanded && self.saved.lyrics_open
     }
@@ -2348,6 +2323,204 @@ impl App {
         } else {
             crate::ytm::parse_duration_secs(&song.duration).unwrap_or(0)
         }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.saved.manual_offline_mode || self.auto_offline
+    }
+
+    fn is_network_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("dns")
+            || lower.contains("failed to lookup")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("connection")
+            || lower.contains("network")
+            || lower.contains("unreachable")
+            || lower.contains("os error 11001")
+            || lower.contains("os error 10051")
+            || lower.contains("os error 10060")
+            || lower.contains("os error 10061")
+            || lower.contains("os error 10065")
+            || lower.contains("could not reach youtube")
+            || lower.contains("offline")
+    }
+
+    fn enter_auto_offline(&mut self) {
+        if self.auto_offline {
+            return;
+        }
+        crate::log_warn!("Offline", "No internet connection — switched to Offline Mode");
+        self.auto_offline = true;
+        crate::offline::set_offline_mode(true);
+        self.download_manager.cancel_all();
+        self.last_net_probe = Instant::now();
+        self.pages.clear();
+        let cur = self.route().clone();
+        self.ensure(&cur);
+        self.notify("No internet connection — switched to Offline Mode");
+    }
+
+    fn probe_connectivity(&mut self) {
+        if self.net_probe_inflight || self.saved.manual_offline_mode {
+            return;
+        }
+        self.net_probe_inflight = true;
+        self.last_net_probe = Instant::now();
+        let agent = self.yt.agent.clone();
+        let sender = self.sender.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let online = agent
+                .head("https://music.youtube.com/generate_204")
+                .timeout(std::time::Duration::from_secs(2))
+                .call()
+                .is_ok();
+            let _ = sender.send(Event::NetStatus(online));
+            ctx.request_repaint();
+        });
+    }
+
+    fn offline_home_page(&self) -> Page {
+        let tracks = crate::offline::snapshot_tracks();
+        let playlists = crate::offline::snapshot_playlists();
+        let mut sections = Vec::new();
+
+        if !playlists.is_empty() {
+            sections.push(Section {
+                title: "Offline Playlists & Albums".to_owned(),
+                layout: crate::ytm::Layout::Cards,
+                items: playlists.iter().map(|p| p.to_item()).collect(),
+            });
+        }
+
+        let downloaded: Vec<Item> = tracks
+            .iter()
+            .filter(|t| t.source == crate::offline::OfflineSource::Downloaded)
+            .map(|t| t.to_item())
+            .collect();
+        if !downloaded.is_empty() {
+            sections.push(Section {
+                title: "Downloaded Songs".to_owned(),
+                layout: crate::ytm::Layout::Tracks,
+                items: downloaded,
+            });
+        }
+
+        let local: Vec<Item> = tracks
+            .iter()
+            .filter(|t| t.source == crate::offline::OfflineSource::LocalFile)
+            .map(|t| t.to_item())
+            .collect();
+        if !local.is_empty() {
+            sections.push(Section {
+                title: "Local Music".to_owned(),
+                layout: crate::ytm::Layout::Tracks,
+                items: local,
+            });
+        }
+
+        let recent_offline: Vec<Item> = self
+            .saved
+            .listen_history
+            .iter()
+            .filter(|e| crate::offline::is_track_offline(&e.item.video_id))
+            .take(15)
+            .map(|e| e.item.clone())
+            .collect();
+        if !recent_offline.is_empty() {
+            sections.push(Section {
+                title: "Recently Played (Offline)".to_owned(),
+                layout: crate::ytm::Layout::Tracks,
+                items: recent_offline,
+            });
+        }
+
+        let filter = self.saved.home_filter.trim();
+        if !filter.is_empty() && !filter.eq_ignore_ascii_case("all") {
+            let filter_lower = filter.to_lowercase();
+            sections.retain(|s| {
+                s.title.to_lowercase().contains(&filter_lower)
+                    || s.items.iter().any(|it| {
+                        it.title.to_lowercase().contains(&filter_lower)
+                            || it.subtitle.to_lowercase().contains(&filter_lower)
+                    })
+            });
+        }
+
+        Page {
+            header: None,
+            sections,
+            partial: false,
+        }
+    }
+
+    fn offline_search_page(&self, query: &str) -> Page {
+        let q = query.trim().to_lowercase();
+        let tracks = crate::offline::snapshot_tracks();
+        let playlists = crate::offline::snapshot_playlists();
+
+        let matched_tracks: Vec<Item> = tracks
+            .iter()
+            .filter(|t| {
+                q.is_empty()
+                    || t.title.to_lowercase().contains(&q)
+                    || t.artist.to_lowercase().contains(&q)
+                    || t.album.to_lowercase().contains(&q)
+            })
+            .map(|t| t.to_item())
+            .collect();
+
+        let matched_playlists: Vec<Item> = playlists
+            .iter()
+            .filter(|p| {
+                q.is_empty()
+                    || p.title.to_lowercase().contains(&q)
+                    || p.author.to_lowercase().contains(&q)
+            })
+            .map(|p| p.to_item())
+            .collect();
+
+        let mut sections = Vec::new();
+        if !matched_playlists.is_empty() {
+            sections.push(Section {
+                title: "Offline Playlists & Albums".to_owned(),
+                layout: crate::ytm::Layout::Cards,
+                items: matched_playlists,
+            });
+        }
+        if !matched_tracks.is_empty() {
+            sections.push(Section {
+                title: "Offline Songs & Local Files".to_owned(),
+                layout: crate::ytm::Layout::Tracks,
+                items: matched_tracks,
+            });
+        }
+        Page {
+            header: None,
+            sections,
+            partial: false,
+        }
+    }
+
+    fn offline_browse_page(&self, id: &str) -> Option<Page> {
+        let pl = crate::offline::get_offline_playlist(id)?;
+        let items: Vec<Item> = pl
+            .track_ids
+            .iter()
+            .filter_map(|tid| crate::offline::get_offline_track(tid).map(|t| t.to_item()))
+            .collect();
+        let header = pl.to_item();
+        Some(Page {
+            header: Some(header),
+            sections: vec![Section {
+                title: "Offline Tracks".to_owned(),
+                layout: crate::ytm::Layout::Tracks,
+                items,
+            }],
+            partial: false,
+        })
     }
 
     fn look_up_lyrics(&mut self) {
@@ -2364,6 +2537,14 @@ impl App {
             self.lyrics = None;
             return;
         }
+        if let Some(offline_lyrics) = crate::offline::get_offline_lyrics(&song.video_id) {
+            self.lyrics = Some((song.video_id.clone(), Words::Ready(offline_lyrics)));
+            return;
+        }
+        if self.is_offline() || crate::offline::is_local_id(&song.video_id) {
+            self.lyrics = Some((song.video_id.clone(), Words::Failed));
+            return;
+        }
         let (song, seconds, prefer_latin) = (song.clone(), self.song_seconds(&song), self.saved.lyrics_romanized);
         self.lyrics = Some((song.video_id.clone(), Words::Loading));
         self.background(move |yt| {
@@ -2373,6 +2554,9 @@ impl App {
     }
 
     fn look_up_covers(&mut self) {
+        if self.is_offline() {
+            return;
+        }
         for video_id in self.saved.covers.wanted.take() {
             if self.cover_tried.insert(video_id.clone()) {
                 self.cover_queue.push(video_id);
@@ -2393,7 +2577,7 @@ impl App {
     }
 
     fn load_library(&self) {
-        if self.yt.signed_in() {
+        if !self.is_offline() && self.yt.signed_in() {
             self.background(|yt| yt.library().ok().map(Event::Library));
             self.background(|yt| yt.liked().ok().map(Event::Liked));
             self.background(|yt| yt.accounts().ok().map(Event::Accounts));
@@ -2482,7 +2666,20 @@ impl App {
     }
 
     fn ensure(&mut self, route: &Route) {
-        if self.pages.contains_key(route) || matches!(route, Route::Liked | Route::Recent | Route::Stats | Route::Settings(_) | Route::CustomPlaylist(_)) {
+        if self.pages.contains_key(route) || matches!(route, Route::Liked | Route::Offline | Route::Recent | Route::Stats | Route::Settings(_) | Route::CustomPlaylist(_)) {
+            return;
+        }
+        if self.is_offline() {
+            let load = match route {
+                Route::Home => Load::Ready(Box::new(self.offline_home_page())),
+                Route::Search(q) => Load::Ready(Box::new(self.offline_search_page(q))),
+                Route::Browse(id) => match self.offline_browse_page(id) {
+                    Some(page) => Load::Ready(Box::new(page)),
+                    None => Load::Failed("This playlist or album is not downloaded for offline playback.".to_owned()),
+                },
+                _ => return,
+            };
+            self.pages.insert(route.clone(), load);
             return;
         }
         if self.pages.len() >= CACHED_PAGES {
@@ -2515,7 +2712,7 @@ impl App {
                     let _ = sender.send(Event::Page(route.clone(), Ok(Box::new(page.clone()))));
                     ctx.request_repaint();
                 }),
-                Route::Liked | Route::Recent | Route::Stats | Route::Settings(_) | Route::CustomPlaylist(_) => return,
+                Route::Liked | Route::Offline | Route::Recent | Route::Stats | Route::Settings(_) | Route::CustomPlaylist(_) => return,
             };
             let _ = sender.send(Event::Page(route, result.map(Box::new)));
             ctx.request_repaint();
@@ -2634,7 +2831,11 @@ impl App {
         if let Some(next) = self.saved.queue.get(index + 1) {
             self.player.preload(&next.video_id);
         }
-        if index + RADIO_MARGIN >= self.saved.queue.len() && self.radio_seed != item.video_id {
+        if !self.is_offline()
+            && !crate::offline::is_local_id(&item.video_id)
+            && index + RADIO_MARGIN >= self.saved.queue.len()
+            && self.radio_seed != item.video_id
+        {
             self.radio_seed = item.video_id.clone();
             let (yt, sender, ctx, seed) = (self.yt.clone(), self.sender.clone(), self.ctx.clone(), item.video_id.clone());
             std::thread::spawn(move || {
@@ -2955,6 +3156,12 @@ impl App {
                 }
                 Event::Part(..) => {}
                 Event::Page(Route::Home, result) => {
+                    if let Err(message) = &result {
+                        if Self::is_network_error(message) && !self.is_offline() {
+                            self.enter_auto_offline();
+                            continue;
+                        }
+                    }
                     let page = self.home_page(false);
                     let load = match result {
                         Err(message) if page.sections.is_empty() => Load::Failed(message),
@@ -2972,7 +3179,41 @@ impl App {
                         self.play(vec![song], 0);
                     }
                 }
-                Event::Page(route, Err(message)) => drop(self.pages.insert(route, Load::Failed(message))),
+                Event::Page(route, Err(message)) => {
+                    if Self::is_network_error(&message) && !self.is_offline() {
+                        self.enter_auto_offline();
+                    } else {
+                        self.pages.insert(route, Load::Failed(message));
+                    }
+                }
+                Event::NetStatus(online) => {
+                    self.net_probe_inflight = false;
+                    if !online && !self.auto_offline && !self.saved.manual_offline_mode {
+                        self.enter_auto_offline();
+                    } else if online && self.auto_offline {
+                        self.auto_offline = false;
+                        crate::offline::set_offline_mode(self.saved.manual_offline_mode);
+                        if !self.saved.manual_offline_mode {
+                            crate::log_info!("Offline", "Internet connection restored — back Online");
+                            self.pages.clear();
+                            let cur = self.route().clone();
+                            self.ensure(&cur);
+                            self.load_library();
+                            self.notify("Internet connection restored — back Online");
+                        }
+                    }
+                }
+                Event::LocalLibraryScanned(count) => {
+                    if self.is_offline() {
+                        self.pages.remove(&Route::Home);
+                        if *self.route() == Route::Home {
+                            self.ensure(&Route::Home);
+                        }
+                    }
+                    if count > 0 {
+                        crate::log_info!("Offline", "Local library scan complete: {count} tracks indexed");
+                    }
+                }
                 Event::Suggestions { query, list } => {
                     // Only the newest requested query may update the dropdown.
                     if query == self.suggestions_query {
@@ -3007,7 +3248,11 @@ impl App {
                     if self.yt.signed_in() {
                         toggle(&mut self.saved.liked, item);
                     }
-                    self.notify(message);
+                    if Self::is_network_error(&message) && !self.is_offline() {
+                        self.enter_auto_offline();
+                    } else {
+                        self.notify(message);
+                    }
                 }
                 Event::Cover(video_id, cover) => {
                     self.cover_lookups -= 1;
@@ -3036,6 +3281,11 @@ impl App {
                 Event::Pressed(action) => self.apply(action),
                 Event::Discord(linked) => self.discord_linked = Some(linked),
                 Event::Lyrics(video_id, found) => {
+                    if let Err(message) = &found {
+                        if Self::is_network_error(message) && !self.is_offline() {
+                            self.enter_auto_offline();
+                        }
+                    }
                     if let Some((_, words)) = self.lyrics.as_mut().filter(|(wanted, _)| *wanted == video_id) {
                         *words = match found {
                             Ok(Some(lyrics)) => Words::Ready(lyrics),
@@ -3076,26 +3326,6 @@ impl App {
                 Event::StorageDir(dir) => {
                     self.saved.storage_dir = dir.clone();
                     self.notify(format!("Storage directory set to: {}", dir));
-                }
-                Event::DownloadProgress { video_id, title, percent } => {
-                    if let Some(active) = &mut self.download_active {
-                        if active.video_id == video_id {
-                            active.percent = percent;
-                        }
-                    } else {
-                        self.download_active = Some(DownloadState { video_id, title, percent });
-                    }
-                    self.ctx.request_repaint();
-                }
-                Event::DownloadDone { title, error } => {
-                    if let Some(err) = error {
-                        self.notify(format!("Download failed for '{}': {}", title, err));
-                    } else {
-                        self.notify(format!("Downloaded '{}'", title));
-                    }
-                    self.download_active = None;
-                    self.start_next_download();
-                    self.ctx.request_repaint();
                 }
                 Event::SyncPacket(pkt) => {
                     if pkt.p2p {
@@ -3179,12 +3409,24 @@ impl App {
             self.notify("Your YouTube session ended. Sign in again.");
         }
         self.player.follow_default_device();
+        if self.auto_offline
+            && !self.saved.manual_offline_mode
+            && !self.net_probe_inflight
+            && self.last_net_probe.elapsed() >= Duration::from_secs(12)
+        {
+            self.probe_connectivity();
+        }
         if self.player.position_ms() > 1000 {
             self.consecutive_skips = 0;
         }
         if let Some(message) = self.player.take_error() {
+            if Self::is_network_error(&message) && !self.is_offline() {
+                self.enter_auto_offline();
+            }
+            let is_offline_err = message.contains("Offline: track is not available");
             let is_unavailable = message.contains("UNPLAYABLE")
                 || message.contains("not available")
+                || is_offline_err
                 || message.contains("No compatible audio stream")
                 || message.contains("LOGIN_REQUIRED")
                 || message.contains("Video unavailable")
@@ -3199,7 +3441,11 @@ impl App {
                 if self.consecutive_skips < 5 && self.consecutive_skips < self.saved.queue.len() {
                     self.consecutive_skips += 1;
                     let track_title = self.now_playing().map(|i| i.title.clone()).unwrap_or_else(|| "Track".into());
-                    self.notify(format!("⚠️ \"{track_title}\" is unavailable on YouTube. Skipping to next..."));
+                    if is_offline_err {
+                        self.notify(format!("Skipped uncached track '{track_title}' (Offline Mode)"));
+                    } else {
+                        self.notify(format!("⚠️ \"{track_title}\" is unavailable on YouTube. Skipping to next..."));
+                    }
                     self.next(true);
                 } else {
                     self.consecutive_skips = 0;
@@ -3209,7 +3455,10 @@ impl App {
             } else {
                 self.consecutive_skips = 0;
                 self.player.set_paused(true);
-                if is_unavailable {
+                if is_offline_err {
+                    let track_title = self.now_playing().map(|i| i.title.clone()).unwrap_or_else(|| "Track".into());
+                    self.notify(format!("Track '{track_title}' is not cached for Offline Mode."));
+                } else if is_unavailable {
                     let track_title = self.now_playing().map(|i| i.title.clone()).unwrap_or_else(|| "Track".into());
                     self.notify(format!("⚠️ \"{track_title}\" is unavailable on YouTube."));
                 } else {
@@ -3469,7 +3718,7 @@ impl App {
             Action::Like(item) => {
                 let liked = !self.saved.liked.iter().any(|known| known.key() == item.key());
                 toggle(&mut self.saved.liked, item.clone());
-                if self.yt.signed_in() && item.is_song() {
+                if !self.is_offline() && self.yt.signed_in() && item.is_song() {
                     self.background(move |yt| {
                         let problem = yt.rate(&item.video_id, liked).err()?;
                         Some(Event::LikeRejected(item, format!("Like not saved. {problem}")))
@@ -3920,17 +4169,158 @@ impl App {
                 self.playlist_add_songs.clear();
             }
             Action::DownloadSong(item) => {
-                let already_queued = self.download_active.as_ref().map_or(false, |a| a.video_id == item.video_id)
-                    || self.download_queue.iter().any(|it| it.video_id == item.video_id);
-                if !already_queued {
+                if crate::offline::is_track_offline(&item.video_id) {
+                    self.notify(format!("'{}' is already available offline", item.title));
+                } else {
                     let title = item.title.clone();
-                    self.download_queue.push_back(item);
-                    if self.download_active.is_none() {
-                        self.start_next_download();
-                    } else {
-                        self.notify(format!("Added to download queue: '{}'", title));
+                    self.download_manager.enqueue_track(item);
+                    self.notify(format!("Downloading '{}' for offline playback", title));
+                }
+            }
+            Action::DownloadPlaylist {
+                id,
+                title,
+                author,
+                art_url,
+                is_album,
+                items,
+            } => {
+                let count = items
+                    .iter()
+                    .filter(|i| !i.video_id.is_empty() && !crate::offline::is_local_id(&i.video_id))
+                    .count();
+                if count == 0 {
+                    self.notify("No downloadable tracks in this playlist");
+                } else {
+                    self.download_manager.enqueue_playlist(
+                        id,
+                        title.clone(),
+                        author,
+                        art_url,
+                        is_album,
+                        items,
+                    );
+                    self.notify(format!("Queued {count} tracks from '{title}' for offline"));
+                }
+            }
+            Action::RemoveOfflineTrack(id) => {
+                crate::offline::remove_offline_track(&id);
+                if self.is_offline() {
+                    self.pages.remove(&Route::Home);
+                    if *self.route() == Route::Home {
+                        self.ensure(&Route::Home);
                     }
                 }
+                self.notify("Removed track from offline library");
+            }
+            Action::RemoveOfflinePlaylist(id) => {
+                crate::offline::remove_offline_playlist(&id);
+                if self.is_offline() {
+                    self.pages.remove(&Route::Home);
+                    if *self.route() == Route::Home {
+                        self.ensure(&Route::Home);
+                    }
+                }
+                self.notify("Removed offline playlist");
+            }
+            Action::CancelDownloads => {
+                self.download_manager.cancel_all();
+                self.notify("Download queue cancelled");
+            }
+            Action::ClearAllDownloads => {
+                crate::offline::clear_all_downloads();
+                if self.is_offline() {
+                    self.pages.remove(&Route::Home);
+                    if *self.route() == Route::Home {
+                        self.ensure(&Route::Home);
+                    }
+                }
+                self.notify("Cleared all downloaded tracks");
+            }
+            Action::ImportLocalFolder => {
+                let sender = self.sender.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    if let Some(folder) = crate::offline::pick_local_folder() {
+                        let _ = sender.send(Event::Toast(format!(
+                            "Scanning local music in {}...",
+                            folder.display()
+                        )));
+                        ctx.request_repaint();
+                        let count = crate::offline::import_local_folder(folder);
+                        let _ = sender.send(Event::LocalLibraryScanned(count));
+                        let _ = sender.send(Event::Toast(format!("Indexed {count} local audio tracks")));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Action::ImportLocalFiles => {
+                let sender = self.sender.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let files = crate::offline::pick_local_audio_files();
+                    if !files.is_empty() {
+                        let count = crate::offline::import_local_files(files);
+                        let _ = sender.send(Event::LocalLibraryScanned(count));
+                        let _ = sender.send(Event::Toast(format!("Local library now has {count} tracks")));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Action::RescanLocalLibrary => {
+                let sender = self.sender.clone();
+                let ctx = self.ctx.clone();
+                self.notify("Rescanning local music folders...");
+                std::thread::spawn(move || {
+                    let count = crate::offline::rescan_local_library();
+                    let _ = sender.send(Event::LocalLibraryScanned(count));
+                    let _ = sender.send(Event::Toast(format!("Local scan complete: {count} tracks")));
+                    ctx.request_repaint();
+                });
+            }
+            Action::RemoveLocalFolder(folder) => {
+                let sender = self.sender.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    crate::offline::remove_local_folder(&folder);
+                    let count = crate::offline::snapshot_tracks()
+                        .iter()
+                        .filter(|t| t.source == crate::offline::OfflineSource::LocalFile)
+                        .count();
+                    let _ = sender.send(Event::LocalLibraryScanned(count));
+                    let _ = sender.send(Event::Toast("Removed local music folder".to_owned()));
+                    ctx.request_repaint();
+                });
+            }
+            Action::ToggleOfflineMode(enabled) => {
+                self.saved.manual_offline_mode = enabled;
+                if !enabled {
+                    self.auto_offline = false;
+                }
+                let offline = self.is_offline();
+                crate::offline::set_offline_mode(offline);
+                if offline {
+                    self.download_manager.cancel_all();
+                }
+                self.pages.clear();
+                let cur = self.route().clone();
+                self.ensure(&cur);
+                if !offline {
+                    self.load_library();
+                    self.notify("Switched to Online Mode");
+                } else {
+                    self.notify("Switched to Offline Mode");
+                }
+            }
+            Action::SetDownloadQualityLow(low) => {
+                self.saved.download_quality_low = low;
+                self.download_quality_atomic
+                    .store(low, std::sync::atomic::Ordering::Relaxed);
+                self.notify(if low {
+                    "Download quality: Data Saver (70 kbps)"
+                } else {
+                    "Download quality: High (160 kbps Opus)"
+                });
             }
             Action::SetMiniBackground(bg) => {
                 self.saved.mini_bg = bg;
@@ -4060,6 +4450,10 @@ impl App {
                 let _ = std::process::Command::new("explorer").arg(&dir).spawn();
             }
             Action::StartSyncHost(room) => {
+                if self.is_offline() {
+                    self.notify("Listen Together is unavailable in Offline Mode");
+                    return;
+                }
                 self.sync_mode = crate::sync::SyncMode::Host;
                 self.sync_room = room.clone();
                 self.saved.sync_room_code = room.clone();
@@ -4072,6 +4466,10 @@ impl App {
                 self.notify("🎧 Hosting Listen Together — share the code, or friends can click Join on your Discord profile");
             }
             Action::StartSyncJoin(room) => {
+                if self.is_offline() {
+                    self.notify("Listen Together is unavailable in Offline Mode");
+                    return;
+                }
                 self.sync_mode = crate::sync::SyncMode::Guest;
                 self.sync_room = room.clone();
                 self.saved.sync_room_code = room.clone();
@@ -4124,18 +4522,22 @@ impl App {
             }
             Action::TypeSearch => {
                 self.typed = Some(Instant::now());
-                // Suggestions fire on every keystroke (latest-wins: stale
-                // replies are dropped), so the dropdown feels instant.
-                let query = self.query.trim().to_owned();
-                if !query.is_empty() && self.suggestions_query != query {
-                    self.suggestions_query = query.clone();
+                if self.is_offline() {
                     self.suggestions.clear();
-                    let (yt, sender, ctx, fetch_query) = (self.yt.clone(), self.sender.clone(), self.ctx.clone(), query);
-                    std::thread::spawn(move || {
-                        let list = yt.suggestions(&fetch_query).unwrap_or_default();
-                        let _ = sender.send(Event::Suggestions { query: fetch_query, list });
-                        ctx.request_repaint();
-                    });
+                } else {
+                    // Suggestions fire on every keystroke (latest-wins: stale
+                    // replies are dropped), so the dropdown feels instant.
+                    let query = self.query.trim().to_owned();
+                    if !query.is_empty() && self.suggestions_query != query {
+                        self.suggestions_query = query.clone();
+                        self.suggestions.clear();
+                        let (yt, sender, ctx, fetch_query) = (self.yt.clone(), self.sender.clone(), self.ctx.clone(), query);
+                        std::thread::spawn(move || {
+                            let list = yt.suggestions(&fetch_query).unwrap_or_default();
+                            let _ = sender.send(Event::Suggestions { query: fetch_query, list });
+                            ctx.request_repaint();
+                        });
+                    }
                 }
             }
             Action::Notify(message) => self.notify(message),
@@ -4145,6 +4547,8 @@ impl App {
             Action::SetLyricsDimUnsung(dim) => self.saved.lyrics_dim_unsung = dim,
             Action::SetLyricsRomanized(romanized) => {
                 self.saved.lyrics_romanized = romanized;
+                self.lyrics_latin_atomic
+                    .store(romanized, std::sync::atomic::Ordering::Relaxed);
             }
             Action::SetLyricsFocusMode(focus) => {
                 self.saved.lyrics_focus_mode = focus;
@@ -4373,15 +4777,19 @@ impl App {
                 self.saved.queue = vec![item.clone()];
                 self.saved.current = Some(0);
                 self.play_index(0);
-                self.radio_seed = seed.clone();
-                let (yt, sender, ctx) = (self.yt.clone(), self.sender.clone(), self.ctx.clone());
-                std::thread::spawn(move || {
-                    if let Ok(items) = yt.radio(&seed) {
-                        let _ = sender.send(Event::Radio(seed, items));
-                        ctx.request_repaint();
-                    }
-                });
-                self.notify(format!("Starting radio for {}", item.title));
+                if self.is_offline() || crate::offline::is_local_id(&seed) {
+                    self.notify("Radio is unavailable in Offline Mode or for local tracks");
+                } else {
+                    self.radio_seed = seed.clone();
+                    let (yt, sender, ctx) = (self.yt.clone(), self.sender.clone(), self.ctx.clone());
+                    std::thread::spawn(move || {
+                        if let Ok(items) = yt.radio(&seed) {
+                            let _ = sender.send(Event::Radio(seed, items));
+                            ctx.request_repaint();
+                        }
+                    });
+                    self.notify(format!("Starting radio for {}", item.title));
+                }
             }
             Action::Dislike(item) => {
                 if self.saved.current.and_then(|c| self.saved.queue.get(c)).is_some_and(|cur| cur.video_id == item.video_id) {

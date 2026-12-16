@@ -1,4 +1,4 @@
-use crate::app::{
+﻿use crate::app::{
     Action, App, BarLayout, Covers, CustomPlaylist, GameHudVariant, HistoryEntry, Load, MiniBackground, MiniPalette, MiniVariant, PerfProfile, Repeat, Route, SettingsTab, SidebarBrandStyle, StreamQuality, ThemeMode, ThemePreset, TitleBarBrandStyle, Words,
 };
 use crate::art::Art;
@@ -418,6 +418,7 @@ struct Cx<'a> {
     single: bool,
     playlists: &'a [CustomPlaylist],
     blocked_artists: &'a [String],
+    active_playlists: &'a std::collections::HashSet<String>,
     out: &'a mut Vec<Action>,
 }
 
@@ -1984,6 +1985,8 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
             .show(ctx, |ui| { player_bar(app, ui, &mut out); });
     }
     let mut frame = p_col;
+    let mut bar_sidebar_w = 0.0_f32;
+    let mut bar_queue_w = 0.0_f32;
     if let Some(story) = app.wrap_story.clone() {
         frame = egui::CentralPanel::default()
             .frame(plain(p_col))
@@ -1997,6 +2000,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
     } else {
         let target_sidebar_w = if app.saved.sidebar_open { SIDEBAR_WIDTH } else { 60.0 };
         let anim_sidebar_w = ctx.animate_value_with_time(Id::new("anim-sidebar-w"), target_sidebar_w, 0.22);
+        bar_sidebar_w = anim_sidebar_w;
         egui::SidePanel::left("sidebar")
             .exact_width(anim_sidebar_w)
             .resizable(false)
@@ -2008,6 +2012,9 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                 app.route(),
                 Route::Settings(SettingsTab::Discord | SettingsTab::Appearance | SettingsTab::GamingMode)
             );
+        let is_gaming_preview = matches!(app.route(), Route::Settings(SettingsTab::GamingMode));
+        let preview_side_w = if is_gaming_preview { 480.0_f32.min(ctx.content_rect().width() * 0.42).max(360.0) } else { QUEUE_WIDTH };
+        bar_queue_w = if app.saved.queue_open { QUEUE_WIDTH } else if preview_route { preview_side_w } else { 0.0 };
         if app.saved.queue_open {
             egui::SidePanel::right("queue")
                 .exact_width(QUEUE_WIDTH)
@@ -2066,32 +2073,29 @@ pub fn draw(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                     }
                 });
         }
+    }
 
-        if app.saved.bar_layout != BarLayout::Docked {
-            let screen = ctx.content_rect();
-            let is_gaming_preview = matches!(app.route(), Route::Settings(SettingsTab::GamingMode));
-            let side_w = if is_gaming_preview { 480.0_f32.min(screen.width() * 0.42).max(360.0) } else { QUEUE_WIDTH };
-            let queue_w = if app.saved.queue_open { QUEUE_WIDTH } else if preview_route { side_w } else { 0.0 };
-            let center_x = (anim_sidebar_w + (screen.right() - queue_w)) / 2.0;
+    if app.wrap_story.is_none() && app.saved.bar_layout != BarLayout::Docked {
+        let screen = ctx.content_rect();
+        let center_x = (bar_sidebar_w + (screen.right() - bar_queue_w)) / 2.0;
 
-            let (deck_w, deck_h) = if app.saved.bar_layout == BarLayout::MiniCapsule {
-                (520.0_f32.min(screen.width() - anim_sidebar_w - queue_w - 32.0), 56.0_f32)
-            } else {
-                let max_w = (screen.width() - anim_sidebar_w - queue_w - 48.0).clamp(640.0, 1080.0);
-                (max_w.min(screen.width() - 32.0), 80.0_f32)
-            };
-            let deck_bottom = screen.bottom() - 14.0;
-            let deck_rect = Rect::from_center_size(pos2(center_x, deck_bottom - deck_h / 2.0), vec2(deck_w, deck_h));
+        let (deck_w, deck_h) = if app.saved.bar_layout == BarLayout::MiniCapsule {
+            (520.0_f32.min(screen.width() - bar_sidebar_w - bar_queue_w - 32.0), 56.0_f32)
+        } else {
+            let max_w = (screen.width() - bar_sidebar_w - bar_queue_w - 48.0).clamp(640.0, 1080.0);
+            (max_w.min(screen.width() - 32.0), 80.0_f32)
+        };
+        let deck_bottom = screen.bottom() - 14.0;
+        let deck_rect = Rect::from_center_size(pos2(center_x, deck_bottom - deck_h / 2.0), vec2(deck_w, deck_h));
 
-            egui::Area::new(Id::new("floating-player-bar"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(deck_rect.min)
-                .show(ctx, |ui| {
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(deck_rect), |ui| {
-                        player_bar(app, ui, &mut out);
-                    });
+        egui::Area::new(Id::new("floating-player-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(deck_rect.min)
+            .show(ctx, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(deck_rect), |ui| {
+                    player_bar(app, ui, &mut out);
                 });
-        }
+            });
     }
     app.title_bar.paint(frame);
     sign_in_dialog(app, ctx, &mut out);
@@ -2743,10 +2747,22 @@ fn song_actions(ui: &mut Ui, cx: &mut Cx, item: &Item) {
     if menu_row(ui, icon::THUMBS_DOWN, glyph(17.0), MUTED, "Dislike song").clicked() {
         choice = Some(Action::Dislike(item.clone()));
     }
-    if menu_row(ui, icon::DOWNLOAD_SIMPLE, glyph(17.0), MUTED, "Download song (Opus/160k)").clicked() {
+    let is_local = crate::offline::is_local_id(&item.video_id);
+    if crate::offline::is_track_offline(&item.video_id) {
+        if !is_local {
+            let rm_id = ui.id().with(("menu-rm-off", &item.video_id));
+            let rm_armed = is_confirm_armed(ui, rm_id);
+            let rm_lbl = if rm_armed { "Confirm remove offline?" } else { "Remove offline download" };
+            let rm_col = if rm_armed { Color32::from_rgb(239, 68, 68) } else { Color32::from_rgb(248, 113, 113) };
+            let rm_resp = menu_row(ui, if rm_armed { icon::CHECK } else { icon::TRASH }, glyph(17.0), rm_col, rm_lbl);
+            if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
+                choice = Some(Action::RemoveOfflineTrack(item.video_id.clone()));
+            }
+        }
+    } else if !crate::offline::is_offline_mode() && menu_row(ui, icon::DOWNLOAD_SIMPLE, glyph(17.0), MUTED, "Download for offline").clicked() {
         choice = Some(Action::DownloadSong(item.clone()));
     }
-    if menu_row(ui, icon::SHARE_NETWORK, glyph(17.0), MUTED, "Share").clicked() {
+    if !is_local && menu_row(ui, icon::SHARE_NETWORK, glyph(17.0), MUTED, "Share").clicked() {
         choice = Some(Action::Share(item.clone()));
     }
     if !item.subtitle.is_empty() {
@@ -2786,13 +2802,15 @@ fn song_actions(ui: &mut Ui, cx: &mut Cx, item: &Item) {
     if !item.artist_id.is_empty() || !item.subtitle.is_empty() || !item.album_id.is_empty() {
         menu_divider(ui);
     }
-    if !item.artist_id.is_empty() {
-        if menu_row(ui, icon::MICROPHONE_STAGE, glyph(17.0), MUTED, "Go to artist").clicked() {
-            choice = Some(Action::Go(Route::Browse(item.artist_id.clone())));
-        }
-    } else if !item.subtitle.is_empty() {
-        if menu_row(ui, icon::MICROPHONE_STAGE, glyph(17.0), MUTED, "Go to artist").clicked() {
-            choice = Some(Action::Go(Route::Search(item.subtitle.clone())));
+    if !is_local {
+        if !item.artist_id.is_empty() {
+            if menu_row(ui, icon::MICROPHONE_STAGE, glyph(17.0), MUTED, "Go to artist").clicked() {
+                choice = Some(Action::Go(Route::Browse(item.artist_id.clone())));
+            }
+        } else if !item.subtitle.is_empty() {
+            if menu_row(ui, icon::MICROPHONE_STAGE, glyph(17.0), MUTED, "Go to artist").clicked() {
+                choice = Some(Action::Go(Route::Search(item.subtitle.clone())));
+            }
         }
     }
     if !item.album_id.is_empty() && menu_row(ui, icon::VINYL_RECORD, glyph(17.0), MUTED, "Go to album").clicked() {
@@ -2909,6 +2927,17 @@ fn track_row_with_meta(
         }
         label(ui, pos2(right, mid), Align2::RIGHT_CENTER, &item.duration, sans(13.0), MUTED, 60.0);
         right -= 52.0;
+        if crate::offline::is_track_offline(&item.video_id) {
+            let is_local = crate::offline::is_local_id(&item.video_id);
+            let badge_col = if is_local { accent } else { Color32::from_rgb(74, 222, 128) };
+            let badge_sym = if is_local { icon::FOLDER } else { icon::ARROW_DOWN };
+            let badge_rect = Rect::from_center_size(pos2(right - 10.0, mid), vec2(20.0, 20.0));
+            ui.painter().circle_filled(badge_rect.center(), 9.0, badge_col.gamma_multiply(0.16));
+            ui.painter().text(badge_rect.center(), Align2::CENTER_CENTER, badge_sym, glyph(10.5), badge_col);
+            let b_resp = ui.interact(badge_rect, response.id.with("off-badge"), Sense::hover());
+            describe(&b_resp, if is_local { "Local audio file" } else { "Available offline" });
+            right -= 24.0;
+        }
         let liked = cx.is_liked(item);
         if liked || hover > 0.0 {
             let slot = Rect::from_center_size(pos2(right - 14.0, mid), Vec2::splat(30.0));
@@ -3726,6 +3755,24 @@ fn confirm_step_clicked(ui: &Ui, id: Id, resp: &Response, armed: bool) -> bool {
     false
 }
 
+fn history_status_pill(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    symbol: &str,
+    text: &str,
+    icon_col: Color32,
+    text_col: Color32,
+    fill: Color32,
+) -> Response {
+    let resp = ui.interact(rect, id, Sense::hover());
+    ui.painter().rect_filled(rect, 16.0, fill);
+    ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0_f32, veil(0.10)), StrokeKind::Inside);
+    ui.painter().text(pos2(rect.left() + 15.0, rect.center().y), Align2::CENTER_CENTER, symbol, glyph(13.5), icon_col);
+    label(ui, pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, text, medium(12.5), text_col, rect.width() - 34.0);
+    resp
+}
+
 fn history_action_pill(
     ui: &mut Ui,
     rect: Rect,
@@ -4002,7 +4049,6 @@ fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
         subtitle: count,
         ..Item::default()
     };
-    let play_row_end = pos2(ui.max_rect().right(), ui.cursor().top() + HERO_ART - 21.0);
     let find_key = Id::new(("pl-find", &pl.id));
     let menu = (!pl.songs.is_empty()).then_some(HeroMenu {
         songs: &pl.songs,
@@ -4013,24 +4059,109 @@ fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
     if hero(ui, cx, &header, Some(icon::PLAYLIST), !pl.songs.is_empty(), None, &[], menu) {
         cx.out.push(Action::Play(pl.songs.clone(), 0));
     }
-    let del_id = Id::new(("del-pl-confirm", &pl.id));
-    let del_armed = is_confirm_armed(ui, del_id);
-    let del_w = if del_armed { 112.0 } else { 132.0 };
-    let del_rect = Rect::from_min_size(pos2(play_row_end.x - del_w, play_row_end.y - 16.0), vec2(del_w, 32.0));
-    let del_resp = history_action_pill(
-        ui,
-        del_rect,
-        Id::new(("delete_pl", &pl.id)),
-        if del_armed { icon::CHECK } else { icon::TRASH },
-        if del_armed { "Confirm?" } else { "Delete playlist" },
-        if del_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
-        if del_armed { Color32::WHITE } else { TEXT },
-        if del_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.05) },
-        if del_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.12) },
-    );
-    if confirm_step_clicked(ui, del_id, &del_resp, del_armed) {
-        cx.out.push(Action::DeletePlaylist(pl.id.clone()));
-    }
+    let pl_track_ids: Vec<String> = pl.songs.iter().map(|s| s.video_id.clone()).collect();
+    let (off_done, off_total) = crate::offline::playlist_offline_counts(&pl_track_ids);
+    let dl_all_done = off_total > 0 && off_done == off_total;
+    let is_downloading = cx.active_playlists.contains(&pl.id);
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        if !pl.songs.is_empty() {
+            let dl_btn_w = if dl_all_done { 132.0 } else if is_downloading { 148.0 } else { 156.0 };
+            let (dl_rect, _) = ui.allocate_exact_size(vec2(dl_btn_w, 32.0), Sense::hover());
+            if dl_all_done {
+                history_status_pill(
+                    ui,
+                    dl_rect,
+                    Id::new(("dl_custom_pl", &pl.id)),
+                    icon::CHECK,
+                    "Downloaded",
+                    Color32::from_rgb(74, 222, 128),
+                    Color32::from_rgb(74, 222, 128),
+                    veil(0.05),
+                );
+            } else if is_downloading {
+                let dl_lbl = if off_done > 0 {
+                    format!("Downloading ({off_done}/{off_total})")
+                } else {
+                    "Downloading...".to_owned()
+                };
+                history_status_pill(
+                    ui,
+                    dl_rect,
+                    Id::new(("dl_custom_pl", &pl.id)),
+                    icon::ARROW_DOWN,
+                    &dl_lbl,
+                    MUTED,
+                    MUTED,
+                    veil(0.05),
+                );
+            } else {
+                let dl_lbl = if off_done > 0 {
+                    format!("Download ({off_done}/{off_total})")
+                } else {
+                    "Download all".to_owned()
+                };
+                let dl_resp = history_action_pill(
+                    ui,
+                    dl_rect,
+                    Id::new(("dl_custom_pl", &pl.id)),
+                    icon::ARROW_DOWN,
+                    &dl_lbl,
+                    TEXT,
+                    TEXT,
+                    veil(0.05),
+                    veil(0.12),
+                );
+                if dl_resp.clicked() {
+                    cx.out.push(Action::DownloadPlaylist {
+                        id: pl.id.clone(),
+                        title: pl.name.clone(),
+                        author: "Custom Playlist".to_owned(),
+                        art_url: pl.songs.first().map(|s| s.thumb.clone()).unwrap_or_default(),
+                        is_album: false,
+                        items: pl.songs.clone(),
+                    });
+                }
+            }
+            if dl_all_done {
+                let rm_id = Id::new(("rm-custom-off-pl", &pl.id));
+                let rm_armed = is_confirm_armed(ui, rm_id);
+                let (rm_r, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
+                let rm_resp = history_action_pill(
+                    ui,
+                    rm_r,
+                    Id::new(("rm_custom_off_pl_btn", &pl.id)),
+                    if rm_armed { icon::CHECK } else { icon::TRASH },
+                    if rm_armed { "Confirm?" } else { "Remove offline" },
+                    if rm_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+                    if rm_armed { Color32::WHITE } else { MUTED },
+                    if rm_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
+                    if rm_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
+                );
+                if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
+                    cx.out.push(Action::RemoveOfflinePlaylist(pl.id.clone()));
+                }
+            }
+        }
+        let del_id = Id::new(("del-pl-confirm", &pl.id));
+        let del_armed = is_confirm_armed(ui, del_id);
+        let (del_rect, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
+        let del_resp = history_action_pill(
+            ui,
+            del_rect,
+            Id::new(("delete_pl", &pl.id)),
+            if del_armed { icon::CHECK } else { icon::TRASH },
+            if del_armed { "Confirm?" } else { "Delete playlist" },
+            if del_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+            if del_armed { Color32::WHITE } else { TEXT },
+            if del_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.05) },
+            if del_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.12) },
+        );
+        if confirm_step_clicked(ui, del_id, &del_resp, del_armed) {
+            cx.out.push(Action::DeletePlaylist(pl.id.clone()));
+        }
+    });
     ui.add_space(16.0);
     let find_query = playlist_find_bar(ui, find_key);
     ui.add_space(12.0);
@@ -4101,6 +4232,94 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], query: O
                 });
                 if hero(ui, cx, header, None, playable, Some(saved), &mosaic, menu) {
                     cx.out.push(Action::Play(page_songs.clone(), 0));
+                }
+                if playable && !header.is_artist && !page_songs.is_empty() && !header.browse_id.is_empty() {
+                    let track_ids: Vec<String> = page_songs.iter().map(|s| s.video_id.clone()).collect();
+                    let (off_done, off_total) = crate::offline::playlist_offline_counts(&track_ids);
+                    let all_done = off_total > 0 && off_done == off_total;
+                    let is_downloading = cx.active_playlists.contains(&header.browse_id);
+                    let is_album = header.browse_id.starts_with("MPRE")
+                        || header.subtitle.to_lowercase().contains("album");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = if all_done { 154.0 } else { 172.0 };
+                        let (dl_r, _) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::hover());
+                        if all_done {
+                            history_status_pill(
+                                ui,
+                                dl_r,
+                                Id::new(("dl_browse_pl", &header.browse_id)),
+                                icon::CHECK,
+                                "Downloaded offline",
+                                Color32::from_rgb(74, 222, 128),
+                                Color32::from_rgb(74, 222, 128),
+                                veil(0.06),
+                            );
+                        } else if is_downloading {
+                            let dl_lbl = if off_done > 0 {
+                                format!("Downloading ({off_done}/{off_total})")
+                            } else {
+                                "Downloading...".to_owned()
+                            };
+                            history_status_pill(
+                                ui,
+                                dl_r,
+                                Id::new(("dl_browse_pl", &header.browse_id)),
+                                icon::ARROW_DOWN,
+                                &dl_lbl,
+                                MUTED,
+                                MUTED,
+                                veil(0.06),
+                            );
+                        } else {
+                            let dl_lbl = if off_done > 0 {
+                                format!("Download ({off_done}/{off_total})")
+                            } else {
+                                format!("Download all ({off_total})")
+                            };
+                            let dl_resp = history_action_pill(
+                                ui,
+                                dl_r,
+                                Id::new(("dl_browse_pl", &header.browse_id)),
+                                icon::ARROW_DOWN,
+                                &dl_lbl,
+                                TEXT,
+                                TEXT,
+                                veil(0.06),
+                                veil(0.14),
+                            );
+                            if dl_resp.clicked() {
+                                cx.out.push(Action::DownloadPlaylist {
+                                    id: header.browse_id.clone(),
+                                    title: header.title.clone(),
+                                    author: header.subtitle.clone(),
+                                    art_url: header.thumb.clone(),
+                                    is_album,
+                                    items: page_songs.clone(),
+                                });
+                            }
+                        }
+                        if all_done {
+                            ui.add_space(8.0);
+                            let rm_id = Id::new(("rm-off-pl", &header.browse_id));
+                            let rm_armed = is_confirm_armed(ui, rm_id);
+                            let (rm_r, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
+                            let rm_resp = history_action_pill(
+                                ui,
+                                rm_r,
+                                Id::new(("rm_browse_pl", &header.browse_id)),
+                                if rm_armed { icon::CHECK } else { icon::TRASH },
+                                if rm_armed { "Confirm?" } else { "Remove offline" },
+                                if rm_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+                                if rm_armed { Color32::WHITE } else { MUTED },
+                                if rm_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
+                                if rm_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
+                            );
+                            if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
+                                cx.out.push(Action::RemoveOfflinePlaylist(header.browse_id.clone()));
+                            }
+                        }
+                    });
                 }
                 ui.add_space(8.0);
             }
@@ -4272,47 +4491,109 @@ fn home_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, home_load
 
     ui.add_space(4.0);
     let (greet_row, _) = ui.allocate_exact_size(vec2(width, 58.0), Sense::hover());
-    label(ui, pos2(greet_row.left(), greet_row.center().y), Align2::LEFT_CENTER, greeting, bold(44.0), t_color, width);
+    label(ui, pos2(greet_row.left(), greet_row.center().y), Align2::LEFT_CENTER, greeting, bold(44.0), t_color, width - 180.0);
+    let is_offline = crate::offline::is_offline_mode();
+    if is_offline {
+        let badge_r = Rect::from_min_size(pos2(greet_row.right() - 148.0, greet_row.center().y - 15.0), vec2(148.0, 30.0));
+        let b_resp = ui.interact(badge_r, Id::new("home-offline-badge"), Sense::click());
+        let b_hov = hover_of(ui, &b_resp);
+        ui.painter().rect_filled(badge_r, 15.0, Color32::from_rgba_unmultiplied(245, 158, 11, (38.0 + 18.0 * b_hov) as u8));
+        ui.painter().rect_stroke(badge_r, 15.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 140)), StrokeKind::Inside);
+        ui.painter().text(badge_r.center(), Align2::CENTER_CENTER, "Offline Mode", bold(12.0), Color32::from_rgb(252, 211, 77));
+        describe(&b_resp, "Offline Mode active — click to open Offline & Local");
+        if b_resp.clicked() {
+            cx.out.push(Action::Go(Route::Offline));
+        }
+    }
     ui.add_space(16.0);
 
     const CATEGORIES: [&str; 11] = [
         "All", "Podcasts", "Workout", "Feel good", "Energize", "Relax", "Romance", "Sad", "Party", "Commute", "Sleep",
     ];
-    let (chip_row, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
-    let mut chip_x = chip_row.left();
-    let active_filter = saved.home_filter.as_str();
+    let offline_mood_id = Id::new("home-offline-mood");
+    let offline_mood: String = ui.data(|d| d.get_temp(offline_mood_id)).unwrap_or_else(|| "All".to_owned());
+    let active_filter = if is_offline { offline_mood.as_str() } else { saved.home_filter.as_str() };
 
-    for &cat in &CATEGORIES {
-        let is_active = active_filter.eq_ignore_ascii_case(cat) || (active_filter.is_empty() && cat == "All");
-        let text_w = 16.0 + cat.len() as f32 * 7.5;
-        let chip_rect = Rect::from_min_size(pos2(chip_x, chip_row.top()), vec2(text_w, 30.0));
-        let resp = ui.interact(chip_rect, Id::new(("home-cat-chip", cat)), Sense::click());
-        let hover = hover_of(ui, &resp);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for &cat in &CATEGORIES {
+            let is_active = active_filter.eq_ignore_ascii_case(cat) || (active_filter.is_empty() && cat == "All");
+            let text_w = 16.0 + cat.len() as f32 * 7.5;
+            let (chip_rect, resp) = ui.allocate_exact_size(vec2(text_w, 30.0), Sense::click());
+            let hover = hover_of(ui, &resp);
 
-        if is_active {
-            let active_text_col = contrast_text_for(pal_color);
-            ui.painter().rect_filled(chip_rect, 15.0, pal_color);
-            if active_text_col != Color32::WHITE {
-                ui.painter().rect_stroke(chip_rect, 15.0, Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 170)), StrokeKind::Inside);
+            if is_active {
+                let active_text_col = contrast_text_for(pal_color);
+                ui.painter().rect_filled(chip_rect, 15.0, pal_color);
+                if active_text_col != Color32::WHITE {
+                    ui.painter().rect_stroke(chip_rect, 15.0, Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 170)), StrokeKind::Inside);
+                }
+                ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, cat, bold(12.5), active_text_col);
+            } else {
+                ui.painter().rect_filled(chip_rect, 15.0, veil(if is_light { 0.08 + 0.05 * hover } else { 0.05 + 0.05 * hover }));
+                ui.painter().rect_stroke(chip_rect, 15.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
+                ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, cat, medium(12.5), if hover > 0.1 { t_color } else { m_color });
             }
-            ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, cat, bold(12.5), active_text_col);
-        } else {
-            ui.painter().rect_filled(chip_rect, 15.0, veil(if is_light { 0.08 + 0.05 * hover } else { 0.05 + 0.05 * hover }));
-            ui.painter().rect_stroke(chip_rect, 15.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
-            ui.painter().text(chip_rect.center(), Align2::CENTER_CENTER, cat, medium(12.5), if hover > 0.1 { t_color } else { m_color });
-        }
 
-        if resp.clicked() {
-            cx.out.push(Action::SetHomeFilter(cat.to_owned()));
+            if resp.clicked() {
+                if is_offline {
+                    ui.data_mut(|d| d.insert_temp(offline_mood_id, cat.to_owned()));
+                } else {
+                    cx.out.push(Action::SetHomeFilter(cat.to_owned()));
+                }
+            }
         }
-        chip_x += text_w + 8.0;
-        if chip_x > chip_row.right() - 50.0 {
-            break;
-        }
-    }
+    });
     ui.add_space(22.0);
 
     draw_scheduled_wrap_banner(ui, cx, saved, 0.0, width, pal_color, is_light, true);
+
+    if is_offline {
+        let filter_q = if active_filter.eq_ignore_ascii_case("All") { "" } else { active_filter };
+        let recent_filtered: Vec<Item> = saved
+            .recent
+            .iter()
+            .filter(|s| filter_q.is_empty() || item_matches_query(s, filter_q))
+            .cloned()
+            .collect();
+        if !recent_filtered.is_empty() {
+            let (cards_count, card_w) = columns(width, CARD_MIN, CARD_GAP);
+            let shown = recent_filtered.len().min(cards_count.max(1));
+            let (head_row, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+            label(ui, head_row.left_center(), Align2::LEFT_CENTER, "Jump back in", bold(20.0), t_color, width - 120.0);
+            if text_button(ui, head_row.right_center(), ui.id().with("home-recent-all"), "See all").clicked() {
+                cx.out.push(Action::Go(Route::Recent));
+            }
+            ui.add_space(12.0);
+            let cell = vec2(card_w, card_w + CARD_TEXT);
+            let recent_slice = &recent_filtered[..shown];
+            grid(ui, shown, cards_count.max(1), cell, vec2(CARD_GAP, 14.0), |ui, index, rect| {
+                card(ui, cx, recent_slice, index, rect, ui.id().with(("home-recent-off", index)));
+            });
+            ui.add_space(28.0);
+        }
+
+        let off_tracks: Vec<Item> = crate::offline::snapshot_tracks()
+            .into_iter()
+            .map(|t| t.to_item())
+            .filter(|s| filter_q.is_empty() || item_matches_query(s, filter_q))
+            .collect();
+        if off_tracks.is_empty() {
+            message(
+                ui,
+                icon::ARROW_DOWN,
+                if filter_q.is_empty() { "You're in Offline Mode" } else { "No matching offline tracks" },
+                if filter_q.is_empty() {
+                    "Download songs or import local audio files in Offline & Local to listen without internet."
+                } else {
+                    "Try selecting 'All' or another mood."
+                },
+            );
+        } else {
+            section_view(ui, cx, "Offline & Local", Layout::Tracks, &off_tracks, ui.id().with("home-off-tracks"), false);
+        }
+        return;
+    }
 
     if (active_filter.is_empty() || active_filter.eq_ignore_ascii_case("All")) && !saved.recent.is_empty() {
         let (cards_count, card_w) = columns(width, CARD_MIN, CARD_GAP);
@@ -4434,10 +4715,30 @@ fn search_bar_with_live_results(
             Suggestion(&'a String),
             Result(&'a Item),
         }
+        let offline_hits: Vec<Item>;
         let mut entries: Vec<DropEntry> = Vec::new();
         if query_trimmed.is_empty() {
             entries.push(DropEntry::Hint("Recent searches"));
             entries.extend(saved.recent_searches.iter().map(DropEntry::Recent));
+        } else if crate::offline::is_offline_mode() || matches!(pages.get(&Route::Search(query_trimmed.clone())), Some(Load::Failed(_))) {
+            entries.push(DropEntry::Submit);
+            let q_low = query_trimmed.to_lowercase();
+            offline_hits = crate::offline::snapshot_tracks()
+                .into_iter()
+                .filter(|t| {
+                    t.title.to_lowercase().contains(&q_low)
+                        || t.artist.to_lowercase().contains(&q_low)
+                        || t.album.to_lowercase().contains(&q_low)
+                })
+                .take(6)
+                .map(|t| t.to_item())
+                .collect();
+            if offline_hits.is_empty() {
+                entries.push(DropEntry::Hint("No matching offline or local tracks."));
+            } else {
+                entries.push(DropEntry::Hint("Offline & Local matches"));
+                entries.extend(offline_hits.iter().map(DropEntry::Result));
+            }
         } else {
             entries.push(DropEntry::Submit);
             if suggestions_for == query_trimmed {
@@ -4451,7 +4752,7 @@ fn search_bar_with_live_results(
                         entries.push(DropEntry::Hint("No quick results — press Enter for the full page."));
                     }
                 }
-                Some(Load::Failed(_)) => entries.push(DropEntry::Hint("Search failed — check your connection.")),
+                Some(Load::Failed(_)) => entries.push(DropEntry::Hint("No offline matches.")),
                 _ => entries.push(DropEntry::Hint("Searching…")),
             }
         }
@@ -4542,6 +4843,21 @@ fn search_discovery_view(query: &mut String, focus_search: &mut bool, saved: &cr
 
     search_bar_with_live_results(query, focus_search, saved, pages, suggestions, suggestions_for, ui, cx);
     ui.add_space(24.0);
+
+    if crate::offline::is_offline_mode() {
+        let off_items: Vec<Item> = crate::offline::snapshot_tracks().into_iter().map(|t| t.to_item()).collect();
+        if off_items.is_empty() {
+            message(
+                ui,
+                icon::ARROW_DOWN,
+                "Offline Search",
+                "No offline or local tracks yet. Import local files or download music while online.",
+            );
+        } else {
+            section_view(ui, cx, "Offline & Local Library", Layout::Tracks, &off_items, ui.id().with("search-disc-off"), false);
+        }
+        return;
+    }
 
     let (m_head, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
     ui.painter().text(pos2(m_head.left() + 10.0, m_head.center().y), Align2::CENTER_CENTER, icon::HEART, solid(18.0), pal_color);
@@ -4759,41 +5075,59 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
     let pal_color = saved.theme_palette.color();
 
     // 1. Top Header Row: "Library" title on left, "Import (EXPERIMENTAL)" & "+ New Playlist" on right
-    let (head_rect, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
-    label(ui, pos2(head_rect.left(), head_rect.center().y), Align2::LEFT_CENTER, "Library", bold(32.0), t_color, 200.0);
+    let (btn_bg, btn_hov) = (veil(0.06), veil(0.11));
+    let draw_new_pl = |ui: &mut Ui, rect: Rect| -> bool {
+        let resp = ui.interact(rect, Id::new("lib-new-playlist-btn"), Sense::click());
+        let hov = hover_of(ui, &resp);
+        ui.painter().rect_filled(rect, 16.0, btn_bg.lerp_to_gamma(btn_hov, hov));
+        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0_f32, veil(0.12 + 0.08 * hov)), StrokeKind::Inside);
+        ui.painter().text(pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, icon::PLUS, solid(13.0), t_color);
+        label(ui, pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, "New Playlist", medium(12.5), t_color, 85.0);
+        resp.clicked()
+    };
+    let draw_import = |ui: &mut Ui, rect: Rect| -> bool {
+        let resp = ui.interact(rect, Id::new("lib-import-btn"), Sense::click());
+        let hov = hover_of(ui, &resp);
+        ui.painter().rect_filled(rect, 16.0, btn_bg.lerp_to_gamma(btn_hov, hov));
+        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0_f32, veil(0.12 + 0.08 * hov)), StrokeKind::Inside);
+        ui.painter().text(pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(13.0), t_color);
+        label(ui, pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, "Import", medium(12.5), t_color, 52.0);
+        let exp_badge_rect = Rect::from_center_size(pos2(rect.right() - 44.0, rect.center().y), vec2(74.0, 18.0));
+        ui.painter().rect_filled(exp_badge_rect, 9.0, Color32::from_rgba_unmultiplied(220, 38, 38, 36));
+        ui.painter().rect_stroke(exp_badge_rect, 9.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(220, 38, 38, 120)), StrokeKind::Inside);
+        ui.painter().text(exp_badge_rect.center(), Align2::CENTER_CENTER, "EXPERIMENTAL", bold(9.0), Color32::from_rgb(248, 113, 113));
+        resp.clicked()
+    };
 
-    // Top Right Buttons
-    let mut right_x = head_rect.right();
-
-    // "+ New Playlist" button
-    let new_pl_w = 118.0;
-    let new_pl_rect = Rect::from_min_size(pos2(right_x - new_pl_w, head_rect.center().y - 16.0), vec2(new_pl_w, 32.0));
-    right_x -= new_pl_w + 10.0;
-    let new_pl_resp = ui.interact(new_pl_rect, Id::new("lib-new-playlist-btn"), Sense::click());
-    let new_pl_hov = hover_of(ui, &new_pl_resp);
-    ui.painter().rect_filled(new_pl_rect, 16.0, veil(0.06 + 0.05 * new_pl_hov));
-    ui.painter().rect_stroke(new_pl_rect, 16.0, Stroke::new(1.0_f32, veil(0.12 + 0.08 * new_pl_hov)), StrokeKind::Inside);
-    ui.painter().text(pos2(new_pl_rect.left() + 16.0, new_pl_rect.center().y), Align2::CENTER_CENTER, icon::PLUS, solid(13.0), t_color);
-    label(ui, pos2(new_pl_rect.left() + 28.0, new_pl_rect.center().y), Align2::LEFT_CENTER, "New Playlist", medium(12.5), t_color, 85.0);
-    if new_pl_resp.clicked() {
-        cx.out.push(Action::PromptCreatePlaylist);
-    }
-
-    // "Import EXPERIMENTAL" button
-    let import_w = 184.0;
-    let import_rect = Rect::from_min_size(pos2(right_x - import_w, head_rect.center().y - 16.0), vec2(import_w, 32.0));
-    let import_resp = ui.interact(import_rect, Id::new("lib-import-btn"), Sense::click());
-    let import_hov = hover_of(ui, &import_resp);
-    ui.painter().rect_filled(import_rect, 16.0, veil(0.06 + 0.05 * import_hov));
-    ui.painter().rect_stroke(import_rect, 16.0, Stroke::new(1.0_f32, veil(0.12 + 0.08 * import_hov)), StrokeKind::Inside);
-    ui.painter().text(pos2(import_rect.left() + 16.0, import_rect.center().y), Align2::CENTER_CENTER, icon::VINYL_RECORD, glyph(13.0), t_color);
-    label(ui, pos2(import_rect.left() + 28.0, import_rect.center().y), Align2::LEFT_CENTER, "Import", medium(12.5), t_color, 52.0);
-    let exp_badge_rect = Rect::from_center_size(pos2(import_rect.right() - 44.0, import_rect.center().y), vec2(74.0, 18.0));
-    ui.painter().rect_filled(exp_badge_rect, 9.0, Color32::from_rgba_unmultiplied(220, 38, 38, 36));
-    ui.painter().rect_stroke(exp_badge_rect, 9.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(220, 38, 38, 120)), StrokeKind::Inside);
-    ui.painter().text(exp_badge_rect.center(), Align2::CENTER_CENTER, "EXPERIMENTAL", bold(9.0), Color32::from_rgb(248, 113, 113));
-    if import_resp.clicked() {
-        cx.out.push(Action::BrowseStorageDir);
+    if width >= 530.0 {
+        let (head_rect, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
+        label(ui, pos2(head_rect.left(), head_rect.center().y), Align2::LEFT_CENTER, "Library", bold(32.0), t_color, 200.0);
+        let mut right_x = head_rect.right();
+        let new_pl_w = 118.0;
+        let new_pl_rect = Rect::from_min_size(pos2(right_x - new_pl_w, head_rect.center().y - 16.0), vec2(new_pl_w, 32.0));
+        right_x -= new_pl_w + 10.0;
+        if draw_new_pl(ui, new_pl_rect) {
+            cx.out.push(Action::PromptCreatePlaylist);
+        }
+        let import_w = 184.0;
+        let import_rect = Rect::from_min_size(pos2(right_x - import_w, head_rect.center().y - 16.0), vec2(import_w, 32.0));
+        if draw_import(ui, import_rect) {
+            cx.out.push(Action::ImportLocalFolder);
+        }
+    } else {
+        let (head_rect, _) = ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
+        label(ui, pos2(head_rect.left(), head_rect.center().y), Align2::LEFT_CENTER, "Library", bold(30.0), t_color, width);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let (imp_r, _) = ui.allocate_exact_size(vec2(184.0, 32.0), Sense::hover());
+            if draw_import(ui, imp_r) {
+                cx.out.push(Action::ImportLocalFolder);
+            }
+            let (new_r, _) = ui.allocate_exact_size(vec2(118.0, 32.0), Sense::hover());
+            if draw_new_pl(ui, new_r) {
+                cx.out.push(Action::PromptCreatePlaylist);
+            }
+        });
     }
 
     ui.add_space(14.0);
@@ -4812,32 +5146,31 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
         (icon::FOLDER, "Local"),
     ];
 
-    let (chip_strip, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-    let mut c_x = chip_strip.left();
-    for (idx, (sym, name)) in filters.iter().enumerate() {
-        let is_active = idx == cur_filter_idx;
-        let pill_w = 26.0 + name.len() as f32 * 7.5 + 16.0;
-        let pill_rect = Rect::from_min_size(pos2(c_x, chip_strip.top()), vec2(pill_w, 32.0));
-        let resp = ui.interact(pill_rect, Id::new(("lib-filter-pill", idx)), Sense::click());
-        let hover = hover_of(ui, &resp);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for (idx, (sym, name)) in filters.iter().enumerate() {
+            let is_active = idx == cur_filter_idx;
+            let pill_w = 26.0 + name.len() as f32 * 7.5 + 16.0;
+            let (pill_rect, resp) = ui.allocate_exact_size(vec2(pill_w, 32.0), Sense::click());
+            let hover = hover_of(ui, &resp);
 
-        if is_active {
-            ui.painter().rect_filled(pill_rect, 16.0, veil(0.14));
-            ui.painter().rect_stroke(pill_rect, 16.0, Stroke::new(1.0_f32, pal_color), StrokeKind::Inside);
-            ui.painter().text(pos2(pill_rect.left() + 14.0, pill_rect.center().y), Align2::CENTER_CENTER, *sym, glyph(12.5), pal_color);
-            label(ui, pos2(pill_rect.left() + 26.0, pill_rect.center().y), Align2::LEFT_CENTER, *name, bold(12.0), Color32::WHITE, pill_w - 30.0);
-        } else {
-            ui.painter().rect_filled(pill_rect, 16.0, veil(0.04 + 0.04 * hover));
-            ui.painter().rect_stroke(pill_rect, 16.0, Stroke::new(1.0_f32, veil(0.06)), StrokeKind::Inside);
-            ui.painter().text(pos2(pill_rect.left() + 14.0, pill_rect.center().y), Align2::CENTER_CENTER, *sym, glyph(12.5), m_color);
-            label(ui, pos2(pill_rect.left() + 26.0, pill_rect.center().y), Align2::LEFT_CENTER, *name, medium(12.0), if hover > 0.1 { t_color } else { m_color }, pill_w - 30.0);
-        }
+            if is_active {
+                let on_pal = contrast_text_for(pal_color);
+                ui.painter().rect_filled(pill_rect, 16.0, pal_color);
+                ui.painter().text(pos2(pill_rect.left() + 14.0, pill_rect.center().y), Align2::CENTER_CENTER, *sym, glyph(12.5), on_pal);
+                label(ui, pos2(pill_rect.left() + 26.0, pill_rect.center().y), Align2::LEFT_CENTER, *name, bold(12.0), on_pal, pill_w - 30.0);
+            } else {
+                ui.painter().rect_filled(pill_rect, 16.0, veil(0.04 + 0.04 * hover));
+                ui.painter().rect_stroke(pill_rect, 16.0, Stroke::new(1.0_f32, veil(0.06)), StrokeKind::Inside);
+                ui.painter().text(pos2(pill_rect.left() + 14.0, pill_rect.center().y), Align2::CENTER_CENTER, *sym, glyph(12.5), m_color);
+                label(ui, pos2(pill_rect.left() + 26.0, pill_rect.center().y), Align2::LEFT_CENTER, *name, medium(12.0), if hover > 0.1 { t_color } else { m_color }, pill_w - 30.0);
+            }
 
-        if resp.clicked() {
-            ui.data_mut(|d| d.insert_temp(filter_id, idx));
+            if resp.clicked() {
+                ui.data_mut(|d| d.insert_temp(filter_id, idx));
+            }
         }
-        c_x += pill_w + 8.0;
-    }
+    });
     ui.add_space(20.0);
 
     // 3. Filtered Content
@@ -4846,6 +5179,7 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
             enum LibCardTarget {
                 Songs,
                 Recent,
+                Offline,
                 CustomPlaylist(String),
                 Browse(String),
             }
@@ -4890,6 +5224,22 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
                     cover: recent_cover,
                     target: LibCardTarget::Recent,
                     icon_sym: icon::CLOCK_COUNTER_CLOCKWISE,
+                });
+
+                let (dl_cnt, loc_cnt, _) = crate::offline::offline_counts();
+                let off_total = dl_cnt + loc_cnt;
+                let off_sub = if off_total == 0 {
+                    "Downloads & Local".to_owned()
+                } else {
+                    format!("{off_total} tracks")
+                };
+                all_cards.push(LibCard {
+                    title: "Offline & Local".into(),
+                    subtitle: off_sub,
+                    bg: Color32::from_rgb(22, 40, 34),
+                    cover: None,
+                    target: LibCardTarget::Offline,
+                    icon_sym: icon::ARROW_DOWN,
                 });
             }
 
@@ -4978,12 +5328,6 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
                         ui.painter().text(img_rect.center(), Align2::CENTER_CENTER, card.icon_sym, glyph(40.0), ic_col);
                     }
 
-                    if hover > 0.0 {
-                        let play_center = pos2(img_rect.right() - 26.0, img_rect.bottom() - 26.0);
-                        ui.painter().circle_filled(play_center, 18.0, pal_color);
-                        ui.painter().text(play_center, Align2::CENTER_CENTER, icon::PLAY, solid(14.0), Color32::WHITE);
-                    }
-
                     label(ui, pos2(c_x + 2.0, img_rect.bottom() + 12.0), Align2::LEFT_CENTER, &card.title, bold(14.5), t_color, card_size - 4.0);
                     label(ui, pos2(c_x + 2.0, img_rect.bottom() + 28.0), Align2::LEFT_CENTER, &card.subtitle, sans(12.0), m_color, card_size - 4.0);
 
@@ -4991,6 +5335,7 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
                         match &card.target {
                             LibCardTarget::Songs => ui.data_mut(|d| d.insert_temp(filter_id, 4usize)),
                             LibCardTarget::Recent => cx.out.push(Action::Go(Route::Recent)),
+                            LibCardTarget::Offline => cx.out.push(Action::Go(Route::Offline)),
                             LibCardTarget::CustomPlaylist(pl_id) => cx.out.push(Action::Go(Route::CustomPlaylist(pl_id.clone()))),
                             LibCardTarget::Browse(browse_id) => cx.out.push(Action::Go(Route::Browse(browse_id.clone()))),
                         }
@@ -5042,13 +5387,288 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
             );
         }
         _ => {
-            // Local files info view
-            let (info_rect, _) = ui.allocate_exact_size(vec2(width, 100.0), Sense::hover());
-            ui.painter().rect_filled(info_rect, 12.0, veil(0.04));
-            ui.painter().rect_stroke(info_rect, 12.0, Stroke::new(1.0_f32, veil(0.08)), StrokeKind::Inside);
-            let note = "Storage directory: ".to_owned() + &saved.storage_dir;
-            label(ui, pos2(info_rect.center().x, info_rect.center().y - 12.0), Align2::CENTER_CENTER, &note, medium(13.0), t_color, width - 40.0);
-            label(ui, pos2(info_rect.center().x, info_rect.center().y + 12.0), Align2::CENTER_CENTER, "Configure and scan local files in Settings -> Data & storage", sans(12.0), m_color, width - 40.0);
+            offline_library_body(ui, cx, saved, false);
+        }
+    }
+}
+
+fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, show_header: bool) {
+    let width = ui.available_width();
+    let is_light = saved.theme_mode == ThemeMode::Light;
+    let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+    let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+    let pal_color = saved.theme_palette.color();
+
+    let (dl_cnt, loc_cnt, pl_cnt) = crate::offline::offline_counts();
+    let vault_mb = crate::offline::vault_size_bytes() as f64 / (1024.0 * 1024.0);
+    let tracks = crate::offline::snapshot_tracks();
+    let playlists = crate::offline::snapshot_playlists();
+
+    if show_header {
+        ui.add_space(6.0);
+        let (head_r, _) = ui.allocate_exact_size(vec2(width, 46.0), Sense::hover());
+        label(ui, pos2(head_r.left(), head_r.top() + 14.0), Align2::LEFT_CENTER, "Offline & Local", bold(30.0), t_color, width - 160.0);
+        let sub = format!("{dl_cnt} downloaded · {loc_cnt} local files · {pl_cnt} playlists · {vault_mb:.1} MB");
+        label(ui, pos2(head_r.left(), head_r.top() + 38.0), Align2::LEFT_CENTER, &sub, sans(12.5), m_color, width);
+        ui.add_space(14.0);
+    }
+
+    // Action toolbar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        let (f_r, _) = ui.allocate_exact_size(vec2(126.0, 30.0), Sense::hover());
+        if history_action_pill(
+            ui,
+            f_r,
+            Id::new("offline-import-folder"),
+            icon::FOLDER_OPEN,
+            "Import Folder",
+            t_color,
+            t_color,
+            veil(0.06),
+            veil(0.12),
+        ).clicked() {
+            cx.out.push(Action::ImportLocalFolder);
+        }
+        let (fl_r, _) = ui.allocate_exact_size(vec2(118.0, 30.0), Sense::hover());
+        if history_action_pill(
+            ui,
+            fl_r,
+            Id::new("offline-import-files"),
+            icon::PLUS,
+            "Import Files",
+            t_color,
+            t_color,
+            veil(0.06),
+            veil(0.12),
+        ).clicked() {
+            cx.out.push(Action::ImportLocalFiles);
+        }
+        let (rs_r, _) = ui.allocate_exact_size(vec2(92.0, 30.0), Sense::hover());
+        if history_action_pill(
+            ui,
+            rs_r,
+            Id::new("offline-rescan-local"),
+            icon::ARROWS_CLOCKWISE,
+            "Rescan",
+            t_color,
+            t_color,
+            veil(0.06),
+            veil(0.12),
+        ).clicked() {
+            cx.out.push(Action::RescanLocalLibrary);
+        }
+        if !tracks.is_empty() {
+            let play_items: Vec<Item> = tracks.iter().map(|t| t.to_item()).collect();
+            let (p_r, _) = ui.allocate_exact_size(vec2(96.0, 30.0), Sense::hover());
+            let on_pal = contrast_text_for(pal_color);
+            let p_resp = history_action_pill(
+                ui,
+                p_r,
+                Id::new("offline-play-all"),
+                icon::PLAY,
+                "Play all",
+                on_pal,
+                on_pal,
+                pal_color,
+                pal_color.lerp_to_gamma(Color32::WHITE, 0.14),
+            );
+            if p_resp.clicked() {
+                cx.out.push(Action::Play(play_items, 0));
+            }
+        }
+        if dl_cnt > 0 {
+            let clr_id = Id::new("offline-clear-all");
+            let clr_armed = is_confirm_armed(ui, clr_id);
+            let (c_r, _) = ui.allocate_exact_size(vec2(126.0, 30.0), Sense::hover());
+            let c_resp = history_action_pill(
+                ui,
+                c_r,
+                Id::new("offline-clear-btn"),
+                if clr_armed { icon::CHECK } else { icon::TRASH },
+                if clr_armed { "Confirm?" } else { "Clear downloads" },
+                if clr_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+                if clr_armed { Color32::WHITE } else { m_color },
+                if clr_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.05) },
+                if clr_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.12) },
+            );
+            if confirm_step_clicked(ui, clr_id, &c_resp, clr_armed) {
+                cx.out.push(Action::ClearAllDownloads);
+            }
+        }
+    });
+
+    ui.add_space(12.0);
+
+    // Filter chips: All Offline, Downloaded, Local Files, Offline Playlists
+    let sub_id = Id::new("offline-sub-filter");
+    let sub_idx: usize = ui.data(|d| d.get_temp(sub_id)).unwrap_or(0);
+    let tabs = ["All Offline", "Downloaded", "Local Files", "Playlists"];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (idx, title) in tabs.iter().enumerate() {
+            let active = idx == sub_idx;
+            let w = 24.0 + title.len() as f32 * 7.5;
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+            let hov = hover_of(ui, &resp);
+            if active {
+                ui.painter().rect_filled(r, 14.0, pal_color);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, *title, bold(12.0), contrast_text_for(pal_color));
+            } else {
+                ui.painter().rect_filled(r, 14.0, veil(0.06 + 0.05 * hov));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, *title, medium(12.0), if hov > 0.1 { t_color } else { m_color });
+            }
+            if resp.clicked() {
+                ui.data_mut(|d| d.insert_temp(sub_id, idx));
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // Search / filter bar for offline tracks and playlists
+    let filter_id = Id::new("offline-filter-text");
+    let mut filter_text: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
+    let (search_rect, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
+    ui.painter().rect_filled(search_rect, 19.0, veil(0.05));
+    ui.painter().rect_stroke(search_rect, 19.0, Stroke::new(1.0_f32, veil(0.09)), StrokeKind::Inside);
+    ui.painter().text(
+        pos2(search_rect.left() + 16.0, search_rect.center().y),
+        Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        glyph(14.0),
+        m_color,
+    );
+    let inner_search = Rect::from_min_max(
+        pos2(search_rect.left() + 36.0, search_rect.top()),
+        pos2(search_rect.right() - if filter_text.is_empty() { 14.0 } else { 32.0 }, search_rect.bottom()),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner_search)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            let te = egui::TextEdit::singleline(&mut filter_text)
+                .frame(false)
+                .margin(Margin::ZERO)
+                .font(sans(13.0))
+                .text_color(t_color)
+                .hint_text(RichText::new(if sub_idx == 3 { "Filter offline playlists..." } else { "Filter offline songs, artists, albums..." }).color(FAINT))
+                .desired_width(inner_search.width());
+            if ui.add(te).changed() {
+                ui.data_mut(|d| d.insert_temp(filter_id, filter_text.clone()));
+            }
+        },
+    );
+    if !filter_text.is_empty() {
+        let clr_rect = Rect::from_center_size(pos2(search_rect.right() - 16.0, search_rect.center().y), Vec2::splat(22.0));
+        if icon_button(ui, clr_rect, Id::new("offline-clr-filter"), icon::X, glyph(12.0), m_color, "Clear filter").clicked() {
+            ui.data_mut(|d| d.insert_temp(filter_id, String::new()));
+            filter_text.clear();
+        }
+    }
+    let query = filter_text.trim().to_lowercase();
+
+    ui.add_space(12.0);
+
+    if sub_idx == 3 {
+        let filtered_playlists: Vec<_> = playlists
+            .iter()
+            .filter(|pl| {
+                query.is_empty()
+                    || pl.title.to_lowercase().contains(&query)
+                    || pl.author.to_lowercase().contains(&query)
+            })
+            .collect();
+        if playlists.is_empty() {
+            message(
+                ui,
+                icon::LIST,
+                "No offline playlists yet",
+                "Open any playlist or album and click 'Download all' to save it for offline playback.",
+            );
+        } else if filtered_playlists.is_empty() {
+            message(
+                ui,
+                icon::MAGNIFYING_GLASS,
+                "No matching playlists",
+                "Try a different search term.",
+            );
+        } else {
+            for pl in filtered_playlists {
+                let (row, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
+                let click_rect = Rect::from_min_max(row.min, pos2((row.right() - 80.0).max(row.left()), row.bottom()));
+                let resp = ui.interact(click_rect, Id::new(("off-pl-row", &pl.id)), Sense::click());
+                let hov = hover_of(ui, &resp);
+                if hov > 0.0 {
+                    ui.painter().rect_filled(row, 8.0, veil(0.06 * hov));
+                }
+                ui.painter().text(pos2(row.left() + 24.0, row.center().y), Align2::CENTER_CENTER, icon::LIST, glyph(18.0), pal_color);
+                label(ui, pos2(row.left() + 50.0, row.center().y - 8.0), Align2::LEFT_CENTER, &pl.title, bold(14.0), t_color, (width - 140.0).max(60.0));
+                let info = format!("{} · {} tracks", if pl.author.is_empty() { "Playlist" } else { &pl.author }, pl.track_ids.len());
+                label(ui, pos2(row.left() + 50.0, row.center().y + 10.0), Align2::LEFT_CENTER, &info, sans(12.0), m_color, (width - 140.0).max(60.0));
+
+                let play_rect = Rect::from_center_size(pos2(row.right() - 52.0, row.center().y), Vec2::splat(28.0));
+                if icon_button(ui, play_rect, Id::new(("off-pl-play", &pl.id)), icon::PLAY, solid(13.0), pal_color, "Play offline playlist").clicked() {
+                    let pl_items: Vec<Item> = pl
+                        .track_ids
+                        .iter()
+                        .filter_map(|tid| tracks.iter().find(|t| t.id == *tid).map(|t| t.to_item()))
+                        .collect();
+                    if !pl_items.is_empty() {
+                        cx.out.push(Action::Play(pl_items, 0));
+                    }
+                }
+                let del_rect = Rect::from_center_size(pos2(row.right() - 20.0, row.center().y), Vec2::splat(28.0));
+                if icon_button(ui, del_rect, Id::new(("off-pl-del", &pl.id)), icon::TRASH, glyph(13.0), Color32::from_rgb(248, 113, 113), "Remove offline playlist").clicked() {
+                    cx.out.push(Action::RemoveOfflinePlaylist(pl.id.clone()));
+                }
+
+                if resp.clicked() {
+                    if saved.playlists.iter().any(|p| p.id == pl.id) {
+                        cx.out.push(Action::Go(Route::CustomPlaylist(pl.id.clone())));
+                    } else {
+                        cx.out.push(Action::Go(Route::Browse(pl.id.clone())));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let items: Vec<Item> = tracks
+        .iter()
+        .filter(|t| match sub_idx {
+            1 => t.source == crate::offline::OfflineSource::Downloaded,
+            2 => t.source == crate::offline::OfflineSource::LocalFile,
+            _ => true,
+        })
+        .filter(|t| {
+            query.is_empty()
+                || t.title.to_lowercase().contains(&query)
+                || t.artist.to_lowercase().contains(&query)
+                || t.album.to_lowercase().contains(&query)
+        })
+        .map(|t| t.to_item())
+        .collect();
+
+    if tracks.is_empty() || (items.is_empty() && query.is_empty()) {
+        message(
+            ui,
+            icon::MUSIC_NOTE,
+            "No offline or local tracks yet",
+            "Download songs or playlists, or click 'Import Folder' to add local MP3/FLAC/WAV/Opus files.",
+        );
+    } else if items.is_empty() {
+        message(
+            ui,
+            icon::MAGNIFYING_GLASS,
+            "No matching tracks",
+            "Try a different search term.",
+        );
+    } else {
+        for index in 0..items.len() {
+            track_row(ui, cx, &items, index, None);
         }
     }
 }
@@ -5269,6 +5889,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         ..
     } = *app;
 
+    let dl_snap = app.download_manager.snapshot();
     let mut cx = Cx {
         art,
         covers: &saved.covers,
@@ -5278,6 +5899,7 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         single: is_single,
         playlists: &saved.playlists,
         blocked_artists: &saved.blocked_artists,
+        active_playlists: &dl_snap.active_playlists,
         out: &mut *out,
     };
     let margin = Margin {
@@ -5304,6 +5926,9 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                 Route::Liked => {
                     library_page_view(ui, &mut cx, saved, &app.library);
                 }
+                Route::Offline => {
+                    offline_library_body(ui, &mut cx, saved, true);
+                }
                 Route::Recent => history_view(ui, &mut cx, saved),
                 Route::CustomPlaylist(id) => {
                     if let Some(pl) = saved.playlists.iter().find(|p| &p.id == id) {
@@ -5316,7 +5941,40 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                         search_discovery_view(query, focus_search, saved, pages, suggestions, suggestions_query, ui, &mut cx);
                     } else {
                         search_bar_with_live_results(query, focus_search, saved, pages, suggestions, suggestions_query, ui, &mut cx);
-                        page(ui, &mut cx, pages.get(&route), &saved.pinned, Some(q));
+                        let load = pages.get(&route);
+                        if crate::offline::is_offline_mode() || matches!(load, Some(Load::Failed(_))) {
+                            ui.add_space(16.0);
+                            let q_low = q.trim().to_lowercase();
+                            let off_tracks: Vec<Item> = crate::offline::snapshot_tracks()
+                                .into_iter()
+                                .filter(|t| {
+                                    t.title.to_lowercase().contains(&q_low)
+                                        || t.artist.to_lowercase().contains(&q_low)
+                                        || t.album.to_lowercase().contains(&q_low)
+                                })
+                                .map(|t| t.to_item())
+                                .collect();
+                            if off_tracks.is_empty() {
+                                message(
+                                    ui,
+                                    icon::MAGNIFYING_GLASS,
+                                    &format!("No offline results for \"{}\"", q.trim()),
+                                    "Offline search checks your downloaded songs and local audio files.",
+                                );
+                            } else {
+                                section_view(
+                                    ui,
+                                    &mut cx,
+                                    "Offline & Local Results",
+                                    Layout::Tracks,
+                                    &off_tracks,
+                                    ui.id().with(("offline-search-res", q.as_str())),
+                                    false,
+                                );
+                            }
+                        } else {
+                            page(ui, &mut cx, load, &saved.pinned, Some(q));
+                        }
                     }
                 }
                 Route::Home => {
@@ -8298,7 +8956,7 @@ fn storage_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{:.1} MB used of {:.0} MB ({:.0}%)", cached_mb, limit_mb, usage_ratio * 100.0)).font(medium(11.5)).color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} offline songs", cached_count)).font(sans(11.0)).color(MUTED));
+                        ui.label(RichText::new(format!("{} cached songs", cached_count)).font(sans(11.0)).color(MUTED));
                     });
                 });
                 ui.add_space(4.0);
@@ -8344,6 +9002,93 @@ fn storage_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
                     .font(sans(10.5))
                     .color(FAINT),
             );
+        },
+    );
+
+    settings_card_panel(
+        ui,
+        "offline-vault-settings",
+        "Offline Mode & Local Music",
+        "Manage offline downloads, download quality, and local audio folders.",
+        |ui| {
+            let is_light = app.saved.theme_mode == ThemeMode::Light;
+            let t_col = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+            let m_col = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+            let (dl_cnt, loc_cnt, pl_cnt) = crate::offline::offline_counts();
+            let vault_mb = crate::offline::vault_size_bytes() as f64 / (1024.0 * 1024.0);
+            ui.label(
+                RichText::new(format!("{dl_cnt} downloaded · {loc_cnt} local files · {pl_cnt} offline playlists · {vault_mb:.1} MB"))
+                    .font(medium(12.0))
+                    .color(t_col),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(16.0, 6.0);
+                let mut manual_off = app.saved.manual_offline_mode;
+                if ui.checkbox(&mut manual_off, RichText::new("Force Offline Mode").font(medium(12.0)).color(t_col)).changed() {
+                    out.push(Action::ToggleOfflineMode(manual_off));
+                }
+                let mut low_dl = app.saved.download_quality_low;
+                if ui.checkbox(&mut low_dl, RichText::new("Data Saver Downloads (70 kbps)").font(medium(12.0)).color(t_col)).changed() {
+                    out.push(Action::SetDownloadQualityLow(low_dl));
+                }
+            });
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if ui.add_sized([110.0, 28.0], egui::Button::new(RichText::new("+ Add Folder").font(medium(11.5)))).clicked() {
+                    out.push(Action::ImportLocalFolder);
+                }
+                if ui.add_sized([100.0, 28.0], egui::Button::new(RichText::new("+ Add Files").font(medium(11.5)))).clicked() {
+                    out.push(Action::ImportLocalFiles);
+                }
+                if ui.add_sized([76.0, 28.0], egui::Button::new(RichText::new("Rescan").font(medium(11.5)))).clicked() {
+                    out.push(Action::RescanLocalLibrary);
+                }
+                if ui.add_sized([140.0, 28.0], egui::Button::new(RichText::new("Open Offline Library").font(medium(11.5)))).clicked() {
+                    out.push(Action::Go(Route::Offline));
+                }
+                if dl_cnt > 0 {
+                    let clr_id = Id::new("settings-offline-clear");
+                    let clr_armed = is_confirm_armed(ui, clr_id);
+                    let (clr_r, clr_resp) = ui.allocate_exact_size(vec2(126.0, 28.0), Sense::click());
+                    let c_hov = hover_of(ui, &clr_resp);
+                    if clr_armed {
+                        let bg = Color32::from_rgb(239, 68, 68).lerp_to_gamma(Color32::from_rgb(248, 113, 113), c_hov);
+                        ui.painter().rect_filled(clr_r, 6.0, bg);
+                        ui.painter().rect_stroke(clr_r, 6.0, Stroke::new(1.0_f32, veil(0.20)), StrokeKind::Inside);
+                        ui.painter().text(clr_r.center(), Align2::CENTER_CENTER, "Confirm?", bold(11.5), Color32::WHITE);
+                    } else {
+                        ui.painter().rect_filled(clr_r, 6.0, veil(0.06 + 0.05 * c_hov));
+                        ui.painter().rect_stroke(clr_r, 6.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+                        ui.painter().text(clr_r.center(), Align2::CENTER_CENTER, "Clear Downloads", medium(11.5), if c_hov > 0.1 { t_col } else { m_col });
+                    }
+                    if confirm_step_clicked(ui, clr_id, &clr_resp, clr_armed) {
+                        out.push(Action::ClearAllDownloads);
+                    }
+                }
+            });
+
+            let folders = crate::offline::snapshot_local_folders();
+            if !folders.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Local Music Folders").font(medium(11.5)).color(m_col));
+                ui.add_space(4.0);
+                for folder in folders {
+                    ui.horizontal(|ui| {
+                        let max_path_w = (ui.available_width() - 80.0).max(80.0);
+                        ui.add_sized(
+                            [max_path_w, 20.0],
+                            egui::Label::new(RichText::new(&folder).font(sans(11.5)).color(t_col)).truncate(),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            out.push(Action::RemoveLocalFolder(folder));
+                        }
+                    });
+                }
+            }
         },
     );
 }
@@ -11177,9 +11922,16 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     ui.painter().vline(area.right() - 0.5, area.y_range(), Stroke::new(1.0_f32, veil(if is_light { 0.12 } else { 0.06 })));
 
     let is_search = matches!(app.route(), Route::Search(_));
-    let is_library = matches!(app.route(), Route::Liked);
+    let is_library = matches!(app.route(), Route::Liked | Route::Offline);
     let is_history = matches!(app.route(), Route::Recent);
     let is_settings = matches!(app.route(), Route::Settings(_));
+    let dl_prog = app.download_manager.snapshot();
+    let dl_active = dl_prog.active_title.is_some() || dl_prog.queued_count > 0;
+    let dl_pct = if dl_prog.current_total > 0 {
+        (dl_prog.current_done as f32 / dl_prog.current_total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     if anim_w < 110.0 {
         // --- DOCKED SIDEBAR (Image 1) ---
@@ -11236,6 +11988,48 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
             y += 48.0;
         }
 
+        if app.is_offline() {
+            let off_rect = Rect::from_center_size(pos2(area.left() + 30.0, y + 4.0), vec2(44.0, 22.0));
+            let off_resp = ui.interact(off_rect, Id::new("dock-offline-pill"), Sense::click());
+            let off_hov = hover_of(ui, &off_resp);
+            ui.painter().rect_filled(off_rect, 11.0, Color32::from_rgba_unmultiplied(245, 158, 11, (38.0 + 18.0 * off_hov) as u8));
+            ui.painter().rect_stroke(off_rect, 11.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 140)), StrokeKind::Inside);
+            ui.painter().text(off_rect.center(), Align2::CENTER_CENTER, "OFF", bold(10.0), Color32::from_rgb(252, 211, 77));
+            describe(&off_resp, "Offline Mode active — click to open Offline & Local");
+            if off_resp.clicked() {
+                out.push(Action::Go(Route::Offline));
+            }
+        }
+
+        if dl_active {
+            let dl_rect = Rect::from_min_size(pos2(area.left() + 8.0, area.bottom() - 52.0), vec2(area.width() - 16.0, 44.0));
+            let dl_resp = ui.interact(dl_rect, Id::new("dock-dl-prog"), Sense::click());
+            let dl_hov = hover_of(ui, &dl_resp);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+            ui.painter().rect_filled(dl_rect, 8.0, veil(0.06 + 0.06 * dl_hov));
+            ui.painter().rect_stroke(dl_rect, 8.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35 + 0.25 * dl_hov)), StrokeKind::Inside);
+            let sym = if dl_hov > 0.2 { icon::X } else { icon::ARROW_DOWN };
+            let sym_col = if dl_hov > 0.2 { Color32::from_rgb(248, 113, 113) } else { pal_color };
+            ui.painter().text(pos2(dl_rect.center().x, dl_rect.top() + 14.0), Align2::CENTER_CENTER, sym, solid(13.0), sym_col);
+            let pct_lbl = if dl_prog.queued_count > 0 {
+                format!("{:.0}% +{}", dl_pct * 100.0, dl_prog.queued_count)
+            } else {
+                format!("{:.0}%", dl_pct * 100.0)
+            };
+            ui.painter().text(pos2(dl_rect.center().x, dl_rect.top() + 28.0), Align2::CENTER_CENTER, pct_lbl, sans(9.5), m_color);
+            let p_track = Rect::from_min_size(pos2(dl_rect.left() + 6.0, dl_rect.bottom() - 7.0), vec2(dl_rect.width() - 12.0, 3.0));
+            ui.painter().rect_filled(p_track, 1.5, veil(0.12));
+            let fill_w = p_track.width() * dl_pct;
+            if fill_w > 0.0 {
+                ui.painter().rect_filled(Rect::from_min_size(p_track.min, vec2(fill_w, 3.0)), 1.5, pal_color);
+            }
+            let title_hint = dl_prog.active_title.as_deref().unwrap_or("Downloading");
+            describe(&dl_resp, &format!("{title_hint} ({:.0}%) — click to cancel", dl_pct * 100.0));
+            if dl_resp.clicked() {
+                out.push(Action::CancelDownloads);
+            }
+        }
+
         return;
     }
 
@@ -11264,9 +12058,23 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     // Navigation Tabs (Image 1): Home, Search, Library, History, Stats, Settings
     let count = |items: &[Item]| if items.is_empty() { String::new() } else { items.len().to_string() };
     let is_search = matches!(app.route(), Route::Search(_));
-    let is_library = matches!(app.route(), Route::Liked);
+    let is_library = matches!(app.route(), Route::Liked | Route::Offline);
     let is_history = matches!(app.route(), Route::Recent);
     let is_settings = matches!(app.route(), Route::Settings(_));
+
+    if app.is_offline() {
+        let (off_slot, off_resp) = ui.allocate_exact_size(vec2(ui.available_width() - 24.0, 26.0), Sense::click());
+        let off_rect = off_slot.translate(vec2(12.0, 0.0));
+        let off_hov = hover_of(ui, &off_resp);
+        ui.painter().rect_filled(off_rect, 13.0, Color32::from_rgba_unmultiplied(245, 158, 11, (32.0 + 16.0 * off_hov) as u8));
+        ui.painter().rect_stroke(off_rect, 13.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 130)), StrokeKind::Inside);
+        ui.painter().text(off_rect.center(), Align2::CENTER_CENTER, "Offline Mode", bold(11.0), Color32::from_rgb(252, 211, 77));
+        describe(&off_resp, "Offline Mode active — click to open Offline & Local");
+        if off_resp.clicked() {
+            out.push(Action::Go(Route::Offline));
+        }
+        ui.add_space(6.0);
+    }
 
     let links = [
         (icon::HOUSE, "Home", Route::Home, String::new(), *app.route() == Route::Home),
@@ -11343,33 +12151,46 @@ fn sidebar(app: &mut App, ui: &mut Ui, anim_w: f32, out: &mut Vec<Action>) {
     }
 
     let bottom_limit = area.bottom();
-    let dl_box_h = 46.0;
-    let dl_lift = if app.download_active.is_some() { dl_box_h + 8.0 } else { 0.0 };
-    if let Some(active) = &app.download_active {
+    let dl_box_h = 48.0;
+    let dl_lift = if dl_active { dl_box_h + 8.0 } else { 0.0 };
+    if dl_active {
         let dl_rect = Rect::from_min_size(
             pos2(area.left() + 10.0, bottom_limit - dl_box_h - 4.0),
             vec2(area.width() - 20.0, dl_box_h),
         );
+        let dl_resp = ui.interact(dl_rect, Id::new("sidebar-dl-prog"), Sense::click());
+        let dl_hov = hover_of(ui, &dl_resp);
         let pal_color = app.saved.theme_palette.color();
-        ui.painter().rect_filled(dl_rect, 8.0, veil(0.06));
-        ui.painter().rect_stroke(dl_rect, 8.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35)), StrokeKind::Inside);
+        ui.painter().rect_filled(dl_rect, 8.0, veil(0.06 + 0.05 * dl_hov));
+        ui.painter().rect_stroke(dl_rect, 8.0, Stroke::new(1.0_f32, pal_color.gamma_multiply(0.35 + 0.25 * dl_hov)), StrokeKind::Inside);
 
         let icon_pos = pos2(dl_rect.left() + 18.0, dl_rect.top() + 16.0);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
-        ui.painter().text(icon_pos, Align2::CENTER_CENTER, icon::ARROW_DOWN, solid(14.0), pal_color);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        let sym = if dl_hov > 0.2 { icon::X } else { icon::ARROW_DOWN };
+        let sym_col = if dl_hov > 0.2 { Color32::from_rgb(248, 113, 113) } else { pal_color };
+        ui.painter().text(icon_pos, Align2::CENTER_CENTER, sym, solid(14.0), sym_col);
 
-        let pct_str = format!("{:.0}%", active.percent * 100.0);
-        label(ui, pos2(dl_rect.left() + 34.0, dl_rect.top() + 16.0), Align2::LEFT_CENTER, &active.title, medium(12.0), TEXT, dl_rect.width() - 86.0);
-        label(ui, pos2(dl_rect.right() - 10.0, dl_rect.top() + 16.0), Align2::RIGHT_CENTER, &pct_str, sans(11.5), pal_color, 45.0);
+        let title_str = dl_prog.active_title.as_deref().unwrap_or("Downloading...");
+        let right_lbl = if dl_prog.queued_count > 0 {
+            format!("{:.0}% +{}", dl_pct * 100.0, dl_prog.queued_count)
+        } else {
+            format!("{:.0}%", dl_pct * 100.0)
+        };
+        label(ui, pos2(dl_rect.left() + 34.0, dl_rect.top() + 16.0), Align2::LEFT_CENTER, title_str, medium(12.0), t_color, (dl_rect.width() - 104.0).max(40.0));
+        label(ui, pos2(dl_rect.right() - 10.0, dl_rect.top() + 16.0), Align2::RIGHT_CENTER, &right_lbl, sans(11.5), pal_color, 64.0);
 
         let p_track = Rect::from_min_size(pos2(dl_rect.left() + 12.0, dl_rect.bottom() - 10.0), vec2(dl_rect.width() - 24.0, 3.5));
         ui.painter().rect_filled(p_track, 1.75, veil(0.12));
-        let fill_w = p_track.width() * active.percent.clamp(0.0, 1.0);
+        let fill_w = p_track.width() * dl_pct;
         if fill_w > 0.0 {
             ui.painter().rect_filled(Rect::from_min_size(p_track.min, vec2(fill_w, 3.5)), 1.75, pal_color);
             let knob_x = p_track.left() + fill_w;
             ui.painter().circle_filled(pos2(knob_x, p_track.center().y), 3.5, pal_color);
             ui.painter().circle_filled(pos2(knob_x, p_track.center().y), 1.5, Color32::WHITE);
+        }
+        describe(&dl_resp, "Click to cancel active downloads");
+        if dl_resp.clicked() {
+            out.push(Action::CancelDownloads);
         }
     }
 
@@ -12953,6 +13774,7 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     let pal_color = app.saved.theme_palette.color();
     let lyrics = app.saved.lyrics_open;
     let focus_lyrics = lyrics && app.saved.lyrics_focus_mode;
+    let floating_bar_pad = if app.saved.bar_layout != BarLayout::Docked { 96.0 } else { 0.0 };
 
     let tint = |size: f32| app.art.get(ui.ctx(), cover, size).map(|picture| picture.tint);
     let glow = mood(ui, "stage", tint(STAGE_ART).or_else(|| tint(BAR_ART)), PANEL, 0.46);
@@ -12990,7 +13812,7 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
             out.push(Action::SetLyricsFocusMode(false));
         }
 
-        let body = Rect::from_min_max(pos2(top_rect.left(), top_rect.bottom() + 14.0), pos2(top_rect.right(), area.bottom() - 16.0));
+        let body = Rect::from_min_max(pos2(top_rect.left(), top_rect.bottom() + 14.0), pos2(top_rect.right(), area.bottom() - 16.0 - floating_bar_pad));
         let mut list = ui.new_child(UiBuilder::new().id_salt("stage-focus-lyrics").max_rect(body));
         lyrics_view_mode(app, &mut list, out);
         return PANEL.lerp_to_gamma(glow, shown);
@@ -13002,7 +13824,7 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     } else {
         (area.width() * 0.34).clamp(320.0, 440.0)
     };
-    let stage = Rect::from_min_max(area.min, pos2(area.right() - column - 32.0, area.bottom()));
+    let stage = Rect::from_min_max(area.min, pos2(area.right() - column - 32.0, area.bottom() - floating_bar_pad));
     let side = (stage.width() - 96.0).min(stage.height() - 230.0).clamp(120.0, STAGE_ART);
 
     let centered = |text: &str, font: FontId, color: Color32, rows: usize| {
@@ -13048,7 +13870,7 @@ fn now_playing(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Color32 {
     // Open borderless right stage area (Reference 1: no boxed dark container)
     let card = Rect::from_min_max(
         pos2(stage.right(), area.top() + 28.0),
-        pos2(area.right() - 32.0, area.bottom() - 16.0),
+        pos2(area.right() - 32.0, area.bottom() - 16.0 - floating_bar_pad),
     );
     if !lyrics {
         ui.painter().rect_filled(card, 18.0, shade(0.22));
@@ -13111,11 +13933,12 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
     } else {
         item.and_then(|it| parse_duration_str_to_ms(&it.duration)).unwrap_or(0)
     };
-    let cur_pos = if app.playing() {
+    let raw_pos = if app.playing() {
         app.player.position_ms()
     } else {
         app.resume_at.unwrap_or_else(|| app.player.position_ms())
-    }.min(duration);
+    };
+    let cur_pos = if duration > 0 { raw_pos.min(duration) } else { raw_pos };
     if app.playing() {
         ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
@@ -13284,6 +14107,26 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
         let thumb_x = scrub_track.left() + scrub_track.width() * frac;
         ui.painter().circle_filled(pos2(thumb_x, scrub_track.center().y), 4.0, pal_color);
         ui.painter().circle_filled(pos2(thumb_x, scrub_track.center().y), 1.8, Color32::WHITE);
+        if item.is_some() || duration > 0 {
+            label(
+                ui,
+                pos2(scrub_track.left() - 6.0, scrub_track.center().y - 1.0),
+                Align2::RIGHT_CENTER,
+                &clock(cur_pos),
+                sans(9.5),
+                MUTED,
+                34.0,
+            );
+            label(
+                ui,
+                pos2(scrub_track.right() + 6.0, scrub_track.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                &clock(duration),
+                sans(9.5),
+                MUTED,
+                34.0,
+            );
+        }
 
         return Scrub {
             played: frac,
@@ -13362,7 +14205,7 @@ fn player_bar(app: &App, ui: &mut Ui, out: &mut Vec<Action>) -> Scrub {
         ui,
         pos2(track_rect.left() - 8.0, scrub_y),
         Align2::RIGHT_CENTER,
-        &clock(position.min(duration)),
+        &clock(if duration > 0 { position.min(duration) } else { position }),
         sans(11.0),
         MUTED,
         46.0,
@@ -13997,8 +14840,12 @@ pub fn draw_mini(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                     ui.painter().circle_filled(pos2(thumb_x, scrub_rect.center().y), 4.5, pal_color);
                     ui.painter().circle_filled(pos2(thumb_x, scrub_rect.center().y), 2.0, Color32::WHITE);
 
-                    if app.saved.mini_show_clock && duration > 0 {
-                        let dur_text = format!("{} / {}", clock(pos_ms), clock(duration));
+                    if app.saved.mini_show_clock && (duration > 0 || active) {
+                        let dur_text = if duration > 0 {
+                            format!("{} / {}", clock(pos_ms), clock(duration))
+                        } else {
+                            clock(pos_ms)
+                        };
                         ui.painter().text(pos2(card_rect.right() - 40.0, card_rect.top() + 86.0), Align2::RIGHT_CENTER, dur_text, sans(10.0), FAINT);
                     }
                 }
@@ -14209,8 +15056,12 @@ pub fn draw_mini(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
 
                     // 6. Bottom Row: Timestamps on left, Volume with Speaker Icon on bottom right
                     let bot_y = card_rect.top() + 366.0;
-                    if duration > 0 {
-                        let dur_text = format!("{} / {}", clock(pos_ms), clock(duration));
+                    if duration > 0 || active {
+                        let dur_text = if duration > 0 {
+                            format!("{} / {}", clock(pos_ms), clock(duration))
+                        } else {
+                            clock(pos_ms)
+                        };
                         ui.painter().text(pos2(card_rect.left() + 20.0, bot_y), Align2::LEFT_CENTER, dur_text, sans(10.5), FAINT);
                     }
 
@@ -14453,7 +15304,12 @@ pub fn render_quick_hud_card(ui: &mut Ui, app: &App, actions: &mut Vec<Action>, 
 
     let item = app.saved.current.and_then(|c| app.saved.queue.get(c)).cloned();
     let is_playing = app.playing();
-    let dur_ms = app.player.duration_ms();
+    let p_dur = app.player.duration_ms();
+    let dur_ms = if p_dur > 0 {
+        p_dur
+    } else {
+        item.as_ref().and_then(|it| parse_duration_str_to_ms(&it.duration)).unwrap_or(0)
+    };
     let pos_ms = app.player.position_ms();
 
     match variant {

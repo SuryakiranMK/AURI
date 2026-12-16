@@ -204,6 +204,19 @@ fn trim_art_disk_cache_if_needed() {
 }
 
 fn fetch(agent: &ureq::Agent, url: &str) -> Option<image::DynamicImage> {
+    if let Some(pinned) = crate::offline::get_pinned_art_path(url) {
+        if let Ok(bytes) = std::fs::read(&pinned) {
+            if !bytes.is_empty() {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    return Some(img);
+                }
+            }
+        }
+    }
+    if url.starts_with("auri-offline-art://") {
+        return None;
+    }
+
     let path = art_cache_path(url);
     if let Ok(bytes) = std::fs::read(&path) {
         if !bytes.is_empty() {

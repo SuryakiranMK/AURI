@@ -137,7 +137,7 @@ pub struct Stream {
     pub fallback: Option<Box<Stream>>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<(u64, String)>,
     pub synced: bool,
@@ -191,6 +191,7 @@ pub struct Client {
 impl Client {
     pub fn new(visitor: String) -> Self {
         let agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(true)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
             .user_agent(WEB_UA)
@@ -644,6 +645,10 @@ impl Client {
 
     pub fn stream(&self, video_id: &str) -> Result<Stream, String> {
         let low = self.low_quality.load(std::sync::atomic::Ordering::Relaxed);
+        self.stream_with_quality(video_id, low)
+    }
+
+    pub fn stream_with_quality(&self, video_id: &str, low: bool) -> Result<Stream, String> {
         crate::log_stream!("YTM", "Resolving stream for video_id={video_id} (low_quality={low})");
         let mut response = self.player(video_id)?;
         if audio_with_quality(&response, low).is_none() {

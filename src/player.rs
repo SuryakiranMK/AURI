@@ -67,7 +67,7 @@ enum Cmd {
     Load { video_id: String, generation: u64, epoch: u64 },
     Opened(Track),
     Failed { generation: u64, message: String },
-    Seek { ms: u64, epoch: u64 },
+    Seek { ms: u64 },
 }
 
 #[derive(Default)]
@@ -349,44 +349,95 @@ struct Track {
 }
 
 impl Track {
-    fn open(yt: &Arc<ytm::Client>, urls: &Urls, video_id: &str, generation: u64, shared: &Arc<Shared>) -> Result<Track, String> {
-        if let Some(cached_path) = crate::cache::get_cached_track_path(video_id) {
-            crate::log_info!("Cache", "Found cached audio for {video_id} ({cached_path:?})");
-            if let Ok(file) = std::fs::File::open(&cached_path) {
-                let is_opus = cached_path.extension().map_or(true, |ext| ext == "opus");
-                let source = MediaSourceStream::new(Box::new(file), Default::default());
-                let mut hint = Hint::new();
-                hint.with_extension(if is_opus { "webm" } else { "m4a" });
-                if let Ok(probed) = symphonia::default::get_probe().format(&hint, source, &FormatOptions::default(), &MetadataOptions::default()) {
-                    let format = probed.format;
-                    if let Some(track) = format.default_track() {
-                        let (id, time_base) = (track.id, track.codec_params.time_base);
-                        let options = DecoderOptions::default();
-                        let decoder: Result<Box<dyn Decoder>, _> = if is_opus {
-                            OpusStream::try_new(&track.codec_params, &options).map(|s| Box::new(s) as Box<dyn Decoder>).map_err(|e| e.to_string())
-                        } else {
-                            symphonia::default::get_codecs().make(&track.codec_params, &options).map_err(|e| e.to_string())
-                        };
-                        if let Ok(decoder) = decoder {
-                            if shared.generation.load(Relaxed) == generation {
-                                shared.buffered.store(1000, Relaxed);
-                            }
-                            crate::log_audio!("Cache", "Loaded cached track decoder for {video_id}");
-                            return Ok(Track {
-                                video_id: video_id.to_owned(),
-                                generation,
-                                format,
-                                decoder,
-                                id,
-                                time_base,
-                                buffer: None,
-                                trim_ms: None,
-                                finished: false,
-                            });
-                        }
-                    }
+    fn open_local_path(path: &std::path::Path, video_id: &str, generation: u64, shared: &Arc<Shared>) -> Option<Track> {
+        let mut file = std::fs::File::open(path).ok()?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("opus")
+            .to_ascii_lowercase();
+        let hint_ext = if ext == "opus" {
+            let mut magic = [0u8; 4];
+            let is_ogg = std::io::Read::read_exact(&mut file, &mut magic).is_ok() && &magic == b"OggS";
+            let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0));
+            if is_ogg { "ogg" } else { "webm" }
+        } else {
+            ext.as_str()
+        };
+
+        let source = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension(hint_ext);
+        let probed = symphonia::default::get_probe()
+            .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
+            .ok()?;
+        let format = probed.format;
+        let track = format.default_track()?;
+        let (id, time_base) = (track.id, track.codec_params.time_base);
+        let is_opus = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS
+            || ext == "opus";
+        let options = DecoderOptions::default();
+        let decoder: Box<dyn Decoder> = if is_opus {
+            OpusStream::try_new(&track.codec_params, &options)
+                .map(|s| Box::new(s) as Box<dyn Decoder>)
+                .or_else(|_| symphonia::default::get_codecs().make(&track.codec_params, &options))
+                .ok()?
+        } else {
+            symphonia::default::get_codecs()
+                .make(&track.codec_params, &options)
+                .ok()?
+        };
+        if shared.generation.load(Relaxed) == generation {
+            shared.buffered.store(1000, Relaxed);
+            shared.loudness_gain.store(1.0f32.to_bits(), Relaxed);
+            if let Some(frames) = track.codec_params.n_frames {
+                let ms = if let Some(tb) = time_base {
+                    let t = tb.calc_time(frames);
+                    t.seconds
+                        .saturating_mul(1000)
+                        .saturating_add((t.frac * 1000.0).round() as u64)
+                } else if let Some(rate) = track.codec_params.sample_rate.filter(|&r| r > 0) {
+                    frames.saturating_mul(1000) / rate as u64
+                } else {
+                    0
+                };
+                if ms > 0 {
+                    shared.duration_ms.store(ms, Relaxed);
                 }
             }
+        }
+        Some(Track {
+            video_id: video_id.to_owned(),
+            generation,
+            format,
+            decoder,
+            id,
+            time_base,
+            buffer: None,
+            trim_ms: None,
+            finished: false,
+        })
+    }
+
+    fn open(yt: &Arc<ytm::Client>, urls: &Urls, video_id: &str, generation: u64, shared: &Arc<Shared>) -> Result<Track, String> {
+        // 1. Offline-first: always prefer downloaded or local imported files (both online & offline)
+        if let Some(offline_path) = crate::offline::get_offline_audio_path(video_id) {
+            crate::log_info!("Offline", "Playing offline/local audio for {video_id} ({offline_path:?})");
+            return Self::open_local_path(&offline_path, video_id, generation, shared)
+                .ok_or_else(|| format!("Failed to open offline/local audio: {}", offline_path.display()));
+        }
+
+        // 2. Passive stream cache
+        if let Some(cached_path) = crate::cache::get_cached_track_path(video_id) {
+            crate::log_info!("Cache", "Found cached audio for {video_id} ({cached_path:?})");
+            if let Some(track) = Self::open_local_path(&cached_path, video_id, generation, shared) {
+                return Ok(track);
+            }
+        }
+
+        // 3. Do not attempt network streaming if Offline Mode is active
+        if crate::offline::is_offline_mode() || crate::offline::is_local_id(video_id) {
+            return Err("Offline: track is not available locally".to_owned());
         }
 
         let mut stream = resolve(yt, urls, video_id)?;
@@ -537,23 +588,26 @@ impl Track {
         }
     }
 
-    fn seek(&mut self, ms: u64) {
+    fn seek(&mut self, ms: u64) -> bool {
         let from = ms.saturating_sub(PRE_ROLL_MS);
         let time = Time::new(from / 1000, (from % 1000) as f64 / 1000.0);
-        if self
-            .format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time,
-                    track_id: Some(self.id),
-                },
-            )
-            .is_ok()
-        {
-            self.decoder.reset();
-            self.trim_ms = self.time_base.map(|_| ms);
-            self.finished = false;
+        match self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time,
+                track_id: Some(self.id),
+            },
+        ) {
+            Ok(_) => {
+                self.decoder.reset();
+                self.trim_ms = self.time_base.map(|_| ms);
+                self.finished = false;
+                true
+            }
+            Err(err) => {
+                crate::log_warn!("Player", "Seek to {ms}ms failed: {err}");
+                false
+            }
         }
     }
 }
@@ -770,7 +824,11 @@ fn decode_loop(
                 std::thread::spawn(move || {
                     let opened = Track::open(&yt, &urls, &video_id, generation, &shared).or_else(|message| {
                         urls.lock().unwrap().remove(&video_id);
-                        if shared.generation.load(Relaxed) == generation && yt.refresh_clients() {
+                        if !crate::offline::is_offline_mode()
+                            && !crate::offline::is_local_id(&video_id)
+                            && shared.generation.load(Relaxed) == generation
+                            && yt.refresh_clients()
+                        {
                             Track::open(&yt, &urls, &video_id, generation, &shared)
                         } else {
                             Err(message)
@@ -789,7 +847,10 @@ fn decode_loop(
             Some(Cmd::Opened(mut opened)) if current(opened.generation) => {
                 crate::log_audio!("Player", "Cmd::Opened: track ready video_id={}, duration_ms={}", opened.video_id, shared.duration_ms.load(Relaxed));
                 if let Some(ms) = resume.take() {
-                    opened.seek(ms);
+                    if opened.seek(ms) {
+                        shared.position_ms.store(ms, Relaxed);
+                        shared.ended.store(false, Relaxed);
+                    }
                 }
                 track = Some(opened);
                 shared.loading.store(false, Relaxed);
@@ -801,10 +862,16 @@ fn decode_loop(
                 shared.loading.store(false, Relaxed);
                 wake();
             }
-            Some(Cmd::Seek { ms, epoch: flushed }) => {
-                (pending, epoch) = (None, flushed);
+            Some(Cmd::Seek { ms }) => {
                 match &mut track {
-                    Some(track) => track.seek(ms),
+                    Some(track) => {
+                        if track.seek(ms) {
+                            pending = None;
+                            epoch = shared.epoch.fetch_add(1, Relaxed) + 1;
+                            shared.position_ms.store(ms, Relaxed);
+                            shared.ended.store(false, Relaxed);
+                        }
+                    }
                     None => resume = Some(ms),
                 }
             }
@@ -1130,6 +1197,7 @@ impl Player {
         self.shared.position_ms.store(0, Relaxed);
         self.shared.duration_ms.store(0, Relaxed);
         self.shared.buffered.store(0, Relaxed);
+        self.shared.loudness_gain.store(1.0f32.to_bits(), Relaxed);
         self.shared.ended.store(false, Relaxed);
         self.shared.loading.store(true, Relaxed);
         self.shared.error.lock().unwrap().take();
@@ -1142,12 +1210,17 @@ impl Player {
     }
 
     pub fn preload(&self, video_id: &str) {
-        if !crate::cache::is_auto_cache() {
+        if !crate::cache::is_auto_cache()
+            || crate::offline::is_offline_mode()
+            || crate::offline::is_local_id(video_id)
+        {
             return;
         }
         let (yt, urls, video_id) = (self.yt.clone(), self.urls.clone(), video_id.to_owned());
         std::thread::spawn(move || {
-            if crate::cache::get_cached_track_path(&video_id).is_some() {
+            if crate::offline::is_track_offline(&video_id)
+                || crate::cache::get_cached_track_path(&video_id).is_some()
+            {
                 return;
             }
             if let Ok(stream) = resolve(&yt, &urls, &video_id) {
@@ -1171,10 +1244,7 @@ impl Player {
     }
 
     pub fn seek(&self, ms: u64) {
-        let epoch = self.shared.epoch.fetch_add(1, Relaxed) + 1;
-        self.shared.position_ms.store(ms, Relaxed);
-        self.shared.ended.store(false, Relaxed);
-        let _ = self.commands.send(Cmd::Seek { ms, epoch });
+        let _ = self.commands.send(Cmd::Seek { ms });
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -1483,5 +1553,48 @@ mod tests {
     fn test_wasapi_mute_query_and_toggle() {
         assert_eq!(wasapi_mute::get_endpoint_mute("NonExistentAudioDevice123"), None);
         assert!(!wasapi_mute::set_endpoint_mute("NonExistentAudioDevice123", true));
+    }
+
+    #[test]
+    fn test_offline_open_local_webm_duration_and_loudness_reset() {
+        let dir = crate::cache::get_cache_dir();
+        let sample = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("opus") && crate::cache::is_valid_track_file(p));
+        let Some(path) = sample else {
+            return;
+        };
+        let shared = Arc::new(Shared::default());
+        shared.generation.store(1, Relaxed);
+        shared.loudness_gain.store(0.25f32.to_bits(), Relaxed);
+        let track = Track::open_local_path(&path, "test_vid", 1, &shared)
+            .expect("should open cached webm/opus file");
+        assert_eq!(shared.loudness_gain.load(Relaxed), 1.0f32.to_bits());
+        let dur_ms = shared.duration_ms.load(Relaxed);
+        assert!(
+            dur_ms > 20_000,
+            "expected full track duration > 20s (not 5-6s time_base bug), got {dur_ms}ms for {path:?}"
+        );
+        drop(track);
+    }
+
+    #[test]
+    fn test_offline_mode_blocks_uncached_network_stream() {
+        let prev = crate::offline::is_offline_mode();
+        crate::offline::set_offline_mode(true);
+        let yt = Arc::new(ytm::Client::new(String::new()));
+        let urls = Urls::default();
+        let shared = Arc::new(Shared::default());
+        shared.generation.store(1, Relaxed);
+        let err = match Track::open(&yt, &urls, "__uncached_test_id__", 1, &shared) {
+            Ok(_) => panic!("expected offline error for uncached track"),
+            Err(e) => e,
+        };
+        assert!(err.contains("Offline:"), "unexpected error: {err}");
+        crate::offline::set_offline_mode(prev);
     }
 }

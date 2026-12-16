@@ -73,10 +73,11 @@ mod implementation {
         IS_PLAYING.store(playing, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn is_playing() -> bool {
         IS_PLAYING.load(Ordering::Relaxed)
     }
+
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
@@ -586,6 +587,7 @@ mod stubs {
     pub fn set_window_icon(_hwnd: HWND) {}
     pub fn main_hwnd() -> HWND { std::ptr::null_mut() }
     pub fn set_playing(_playing: bool) {}
+    #[allow(dead_code)]
     pub fn is_playing() -> bool { false }
     pub fn is_force_quit() -> bool { false }
 }

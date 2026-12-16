@@ -673,7 +673,8 @@ fn album_of(item: &Item) -> &str {
 }
 
 fn track_url(item: &Item) -> Option<String> {
-    (!item.video_id.is_empty()).then(|| format!("https://music.youtube.com/watch?v={}", item.video_id))
+    (!item.video_id.is_empty() && !crate::offline::is_local_id(&item.video_id))
+        .then(|| format!("https://music.youtube.com/watch?v={}", item.video_id))
 }
 
 fn artist_url(item: &Item) -> Option<String> {
