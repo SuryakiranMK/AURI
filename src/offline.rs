@@ -864,6 +864,9 @@ pub struct DownloadProgress {
     pub active_playlists: HashSet<String>,
 }
 
+const DL_RANGE_BYTES: u64 = 1024 * 1024;
+const DL_WORKERS: usize = 3;
+
 #[derive(Clone)]
 struct DownloadJob {
     item: Item,
@@ -873,6 +876,7 @@ struct DownloadJob {
 struct DownloadQueueState {
     queue: VecDeque<DownloadJob>,
     queued_ids: HashSet<String>,
+    active_jobs: HashMap<String, (String, u64, u64)>,
     pending_playlists: HashMap<String, OfflinePlaylist>,
     progress: DownloadProgress,
     cancelled: bool,
@@ -896,27 +900,36 @@ impl DownloadManager {
             Mutex::new(DownloadQueueState {
                 queue: VecDeque::new(),
                 queued_ids: HashSet::new(),
+                active_jobs: HashMap::new(),
                 pending_playlists: HashMap::new(),
                 progress: DownloadProgress::default(),
                 cancelled: false,
             }),
             Condvar::new(),
         ));
-        let worker_state = Arc::clone(&state);
-        std::thread::Builder::new()
-            .name("auri-offline-dl".into())
-            .spawn(move || {
-                download_worker(
-                    worker_state,
-                    yt,
-                    agent,
-                    ctx,
-                    low_quality,
-                    force_lrclib,
-                    prefer_latin,
-                );
-            })
-            .ok();
+        for worker_idx in 0..DL_WORKERS {
+            let worker_state = Arc::clone(&state);
+            let yt = Arc::clone(&yt);
+            let agent = agent.clone();
+            let ctx = ctx.clone();
+            let low_quality = Arc::clone(&low_quality);
+            let force_lrclib = Arc::clone(&force_lrclib);
+            let prefer_latin = Arc::clone(&prefer_latin);
+            std::thread::Builder::new()
+                .name(format!("auri-offline-dl-{worker_idx}"))
+                .spawn(move || {
+                    download_worker(
+                        worker_state,
+                        yt,
+                        agent,
+                        ctx,
+                        low_quality,
+                        force_lrclib,
+                        prefer_latin,
+                    );
+                })
+                .ok();
+        }
         Self { state }
     }
 
@@ -927,7 +940,7 @@ impl DownloadManager {
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap();
         if g.queued_ids.insert(item.video_id.clone()) {
-            if g.queue.is_empty() && g.progress.active_title.is_none() {
+            if g.queue.is_empty() && g.active_jobs.is_empty() {
                 g.progress.completed_count = 0;
                 g.progress.failed_count = 0;
             }
@@ -937,7 +950,7 @@ impl DownloadManager {
                 playlist_id: None,
             });
             g.progress.queued_count = g.queue.len();
-            cvar.notify_one();
+            cvar.notify_all();
         }
     }
 
@@ -978,7 +991,7 @@ impl DownloadManager {
 
         let (lock, cvar) = &*self.state;
         let mut g = lock.lock().unwrap();
-        if g.queue.is_empty() && g.progress.active_title.is_none() {
+        if g.queue.is_empty() && g.active_jobs.is_empty() {
             g.progress.completed_count = 0;
             g.progress.failed_count = 0;
         }
@@ -996,7 +1009,7 @@ impl DownloadManager {
             }
         }
         g.progress.queued_count = g.queue.len();
-        cvar.notify_one();
+        cvar.notify_all();
     }
 
     pub fn cancel_all(&self) {
@@ -1005,15 +1018,45 @@ impl DownloadManager {
         g.cancelled = true;
         g.queue.clear();
         g.queued_ids.clear();
+        g.active_jobs.clear();
         g.pending_playlists.clear();
         g.progress.queued_count = 0;
         g.progress.active_title = None;
+        g.progress.current_done = 0;
+        g.progress.current_total = 0;
         g.progress.active_playlists.clear();
     }
 
     pub fn snapshot(&self) -> DownloadProgress {
         self.state.0.lock().unwrap().progress.clone()
     }
+}
+
+fn sync_active_progress(g: &mut DownloadQueueState) {
+    if g.active_jobs.is_empty() {
+        g.progress.active_title = None;
+        g.progress.current_done = 0;
+        g.progress.current_total = 0;
+        return;
+    }
+    let mut total_done = 0u64;
+    let mut total_bytes = 0u64;
+    let mut label: Option<String> = None;
+    for (_, (title, done, tot)) in &g.active_jobs {
+        if label.is_none() {
+            label = Some(title.clone());
+        }
+        total_done = total_done.saturating_add(*done);
+        total_bytes = total_bytes.saturating_add(*tot);
+    }
+    let count = g.active_jobs.len();
+    g.progress.active_title = if count > 1 {
+        label.map(|t| format!("{t} (+{} active)", count - 1))
+    } else {
+        label
+    };
+    g.progress.current_done = total_done;
+    g.progress.current_total = total_bytes;
 }
 
 fn pin_art_if_cached(id: &str, url: &str) -> Option<String> {
@@ -1049,10 +1092,10 @@ fn download_and_pin_art(agent: &ureq::Agent, id: &str, url: &str) -> Option<Stri
     if url.is_empty() {
         return None;
     }
-    let target = get_offline_art_dir().join(format!("{}.img", id.replace(':', "_")));
-    if target.is_file() {
-        return Some(target.to_string_lossy().to_string());
+    if let Some(cached) = pin_art_if_cached(id, url) {
+        return Some(cached);
     }
+    let target = get_offline_art_dir().join(format!("{}.img", id.replace(':', "_")));
     let sized_url = ytm::sized(url, 512);
     let mut bytes = Vec::new();
     let resp = agent.get(&sized_url).call().ok()?;
@@ -1065,6 +1108,11 @@ fn download_and_pin_art(agent: &ureq::Agent, id: &str, url: &str) -> Option<Stri
         return Some(target.to_string_lossy().to_string());
     }
     None
+}
+
+fn range_chunk_url(base_url: &str, from: u64, to: u64) -> String {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}range={from}-{to}")
 }
 
 fn download_worker(
@@ -1081,19 +1129,21 @@ fn download_worker(
         let job = {
             let mut g = lock.lock().unwrap();
             while g.queue.is_empty() {
-                g.progress.active_title = None;
-                g.progress.queued_count = 0;
-                g.progress.current_done = 0;
-                g.progress.current_total = 0;
-                g.progress.active_playlists.clear();
-                ctx.request_repaint();
+                if g.active_jobs.is_empty() {
+                    g.progress.active_title = None;
+                    g.progress.queued_count = 0;
+                    g.progress.current_done = 0;
+                    g.progress.current_total = 0;
+                    g.progress.active_playlists.clear();
+                    ctx.request_repaint();
+                }
                 g = cvar.wait(g).unwrap();
             }
             let job = g.queue.pop_front().unwrap();
-            g.progress.active_title = Some(job.item.title.clone());
+            g.active_jobs
+                .insert(job.item.video_id.clone(), (job.item.title.clone(), 0, 0));
             g.progress.queued_count = g.queue.len();
-            g.progress.current_done = 0;
-            g.progress.current_total = 0;
+            sync_active_progress(&mut g);
             ctx.request_repaint();
             job
         };
@@ -1108,6 +1158,7 @@ fn download_worker(
         {
             let mut g = lock.lock().unwrap();
             g.queued_ids.remove(&job.item.video_id);
+            g.active_jobs.remove(&job.item.video_id);
             match res {
                 Ok(()) => {
                     g.progress.completed_count += 1;
@@ -1128,12 +1179,8 @@ fn download_worker(
                     g.pending_playlists.remove(pid);
                 }
             }
-            if g.queue.is_empty() {
-                g.progress.active_title = None;
-                g.progress.queued_count = 0;
-                g.progress.current_done = 0;
-                g.progress.current_total = 0;
-            }
+            g.progress.queued_count = g.queue.len();
+            sync_active_progress(&mut g);
         }
         if let Some(mut pl) = promote_playlist {
             if pl.art_path.is_none() {
@@ -1153,9 +1200,132 @@ fn download_worker(
     }
 }
 
+fn update_job_progress(
+    state: &Arc<(Mutex<DownloadQueueState>, Condvar)>,
+    vid: &str,
+    done: u64,
+    total: u64,
+    ctx: &egui::Context,
+    last_paint: &mut std::time::Instant,
+) {
+    {
+        let mut g = state.0.lock().unwrap();
+        if let Some(entry) = g.active_jobs.get_mut(vid) {
+            entry.1 = done;
+            entry.2 = total;
+            sync_active_progress(&mut g);
+        }
+    }
+    if last_paint.elapsed() >= std::time::Duration::from_millis(100) {
+        *last_paint = std::time::Instant::now();
+        ctx.request_repaint();
+    }
+}
+
+fn download_stream_to_part(
+    state: &Arc<(Mutex<DownloadQueueState>, Condvar)>,
+    agent: &ureq::Agent,
+    user_agent: &str,
+    vid: &str,
+    stream: &ytm::Stream,
+    part_path: &Path,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    let mut file =
+        std::fs::File::create(part_path).map_err(|e| format!("Create file failed: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    let mut last_paint = std::time::Instant::now();
+    let total = stream.len;
+
+    update_job_progress(state, vid, 0, total, ctx, &mut last_paint);
+
+    if total > 0 {
+        while done < total {
+            if state.0.lock().unwrap().cancelled {
+                drop(file);
+                let _ = std::fs::remove_file(part_path);
+                return Err("Cancelled".to_owned());
+            }
+            let from = done;
+            let to = (from + DL_RANGE_BYTES).min(total) - 1;
+            let chunk_url = range_chunk_url(&stream.url, from, to);
+            let resp = agent
+                .get(&chunk_url)
+                .set("User-Agent", user_agent)
+                .call()
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(part_path);
+                    format!("Chunk request failed ({from}-{to}): {e}")
+                })?;
+            let mut reader = resp.into_reader();
+            let mut chunk_read = 0u64;
+            let expected_chunk = (to - from) + 1;
+            while chunk_read < expected_chunk {
+                if state.0.lock().unwrap().cancelled {
+                    drop(file);
+                    let _ = std::fs::remove_file(part_path);
+                    return Err("Cancelled".to_owned());
+                }
+                let n = reader.read(&mut buf).map_err(|e| {
+                    let _ = std::fs::remove_file(part_path);
+                    format!("Read failed: {e}")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).map_err(|e| {
+                    let _ = std::fs::remove_file(part_path);
+                    format!("Write failed: {e}")
+                })?;
+                chunk_read += n as u64;
+                done += n as u64;
+                update_job_progress(state, vid, done, total, ctx, &mut last_paint);
+            }
+            if chunk_read == 0 {
+                break;
+            }
+        }
+    } else {
+        let resp = agent
+            .get(&stream.url)
+            .set("User-Agent", user_agent)
+            .call()
+            .map_err(|e| {
+                let _ = std::fs::remove_file(part_path);
+                format!("Download request failed: {e}")
+            })?;
+        let mut reader = resp.into_reader();
+        loop {
+            if state.0.lock().unwrap().cancelled {
+                drop(file);
+                let _ = std::fs::remove_file(part_path);
+                return Err("Cancelled".to_owned());
+            }
+            let n = reader.read(&mut buf).map_err(|e| {
+                let _ = std::fs::remove_file(part_path);
+                format!("Read failed: {e}")
+            })?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| {
+                let _ = std::fs::remove_file(part_path);
+                format!("Write failed: {e}")
+            })?;
+            done += n as u64;
+            update_job_progress(state, vid, done, total, ctx, &mut last_paint);
+        }
+    }
+
+    file.flush().ok();
+    drop(file);
+    Ok(())
+}
+
 fn process_download_job(
     state: &Arc<(Mutex<DownloadQueueState>, Condvar)>,
-    yt: &ytm::Client,
+    yt: &Arc<ytm::Client>,
     agent: &ureq::Agent,
     item: &Item,
     low_quality: bool,
@@ -1195,11 +1365,8 @@ fn process_download_job(
             let dest = get_offline_audio_dir().join(format!("{vid}.{ext}"));
             if std::fs::copy(&cached, &dest).is_ok() {
                 let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                {
-                    let mut g = state.0.lock().unwrap();
-                    g.progress.current_total = len;
-                    g.progress.current_done = len;
-                }
+                let mut last_paint = std::time::Instant::now();
+                update_job_progress(state, vid, len, len, ctx, &mut last_paint);
                 ctx.request_repaint();
                 if duration_secs == 0 {
                     duration_secs = probe_audio_duration_secs(&dest, &ext);
@@ -1209,7 +1376,7 @@ fn process_download_job(
         }
     }
 
-    // Otherwise download stream directly into offline/audio/
+    // Otherwise download stream directly into offline/audio/ using un-throttled &range= chunks
     if target_audio_path.is_none() {
         if state.0.lock().unwrap().cancelled {
             return Err("Cancelled".to_owned());
@@ -1218,57 +1385,41 @@ fn process_download_job(
         if duration_secs == 0 && stream.duration_ms > 0 {
             duration_secs = stream.duration_ms / 1000;
         }
-        ext = if stream.opus { "opus" } else { "m4a" }.to_owned();
-        let part_path = get_offline_audio_dir().join(format!("{vid}.{ext}.part"));
-        let dest_path = get_offline_audio_dir().join(format!("{vid}.{ext}"));
+        let player_ua = yt.player_agent();
+        let candidates: Vec<&ytm::Stream> = match stream.fallback.as_deref() {
+            Some(fb) => vec![&stream, fb],
+            None => vec![&stream],
+        };
 
-        {
-            let mut g = state.0.lock().unwrap();
-            g.progress.current_total = stream.len;
-        }
-
-        let resp = agent
-            .get(&stream.url)
-            .call()
-            .map_err(|e| format!("Download request failed: {e}"))?;
-        let mut reader = resp.into_reader();
-        let mut file =
-            std::fs::File::create(&part_path).map_err(|e| format!("Create file failed: {e}"))?;
-        let mut buf = [0u8; 64 * 1024];
-        let mut done = 0u64;
-        loop {
-            if state.0.lock().unwrap().cancelled {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err("Cancelled".to_owned());
+        let mut last_err = String::from("Download failed");
+        for cand in candidates {
+            let cand_ext = if cand.opus { "opus" } else { "m4a" }.to_owned();
+            let part_path = get_offline_audio_dir().join(format!("{vid}.{cand_ext}.part"));
+            let dest_path = get_offline_audio_dir().join(format!("{vid}.{cand_ext}"));
+            match download_stream_to_part(state, agent, &player_ua, vid, cand, &part_path, ctx) {
+                Ok(()) => {
+                    if cache::is_valid_track_file(&part_path) {
+                        std::fs::rename(&part_path, &dest_path)
+                            .map_err(|e| format!("Rename failed: {e}"))?;
+                        ext = cand_ext;
+                        target_audio_path = Some(dest_path);
+                        break;
+                    } else {
+                        let _ = std::fs::remove_file(&part_path);
+                        last_err = "Downloaded file failed validation".to_owned();
+                    }
+                }
+                Err(e) => {
+                    if e == "Cancelled" {
+                        return Err(e);
+                    }
+                    last_err = e;
+                }
             }
-            let n = reader.read(&mut buf).map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                format!("Read failed: {e}")
-            })?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                format!("Write failed: {e}")
-            })?;
-            done += n as u64;
-            {
-                let mut g = state.0.lock().unwrap();
-                g.progress.current_done = done;
-            }
-            ctx.request_repaint();
         }
-        file.flush().ok();
-        drop(file);
-
-        if !cache::is_valid_track_file(&part_path) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err("Downloaded file failed validation".to_owned());
+        if target_audio_path.is_none() {
+            return Err(last_err);
         }
-        std::fs::rename(&part_path, &dest_path).map_err(|e| format!("Rename failed: {e}"))?;
-        target_audio_path = Some(dest_path);
     }
 
     let audio_path = target_audio_path.ok_or_else(|| "Missing audio path".to_owned())?;
@@ -1285,10 +1436,6 @@ fn process_download_job(
         }
         return Err("Cancelled".to_owned());
     }
-    let lyrics = yt
-        .lyrics_with_prefs(item, duration_secs, force_lrclib, prefer_latin)
-        .ok()
-        .flatten();
 
     let artist = if !item.artists.is_empty() {
         item.artists
@@ -1323,7 +1470,7 @@ fn process_download_job(
         ext,
         size_bytes,
         added_at: now_unix(),
-        lyrics,
+        lyrics: None,
     };
 
     {
@@ -1342,6 +1489,27 @@ fn process_download_job(
             }
         }
         save_index(&idx);
+    }
+
+    // Fetch lyrics asynchronously so the download worker can immediately proceed to the next track
+    if !is_offline_mode() {
+        let yt_lyr = Arc::clone(yt);
+        let item_lyr = item.clone();
+        let vid_lyr = vid.clone();
+        std::thread::spawn(move || {
+            if is_offline_mode() {
+                return;
+            }
+            if let Ok(Some(lyrics)) =
+                yt_lyr.lyrics_with_prefs(&item_lyr, duration_secs, force_lrclib, prefer_latin)
+            {
+                let mut idx = store().write().unwrap();
+                if let Some(t) = idx.tracks.get_mut(&vid_lyr) {
+                    t.lyrics = Some(lyrics);
+                    save_index(&idx);
+                }
+            }
+        });
     }
 
     Ok(())
@@ -1380,5 +1548,17 @@ mod tests {
         assert!(is_supported_audio_file(Path::new("song.opus")));
         assert!(is_supported_audio_file(Path::new("song.ogg")));
         assert!(!is_supported_audio_file(Path::new("cover.jpg")));
+    }
+
+    #[test]
+    fn test_range_chunk_url() {
+        assert_eq!(
+            range_chunk_url("https://rr1.googlevideo.com/videoplayback?id=abc", 0, 1023),
+            "https://rr1.googlevideo.com/videoplayback?id=abc&range=0-1023"
+        );
+        assert_eq!(
+            range_chunk_url("https://example.com/audio", 1024, 2047),
+            "https://example.com/audio?range=1024-2047"
+        );
     }
 }
