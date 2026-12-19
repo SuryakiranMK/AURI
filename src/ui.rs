@@ -16108,6 +16108,511 @@ pub fn draw_game_hud(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
     actions
 }
 
+fn toast_rand(state: &mut u64) -> f32 {
+    // Fast xorshift64* PRNG for deterministic smooth particle generation
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1Du64) >> 40) as f32) / (1u32 << 24) as f32
+}
+
+#[cfg(windows)]
+fn apply_toast_colorkey(title: &str, cached_hwnd: &mut isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, LWA_COLORKEY, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        let mut hwnd = *cached_hwnd as windows_sys::Win32::Foundation::HWND;
+        if hwnd.is_null() {
+            let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+            hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            if hwnd.is_null() {
+                return;
+            }
+            *cached_hwnd = hwnd as isize;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let wanted = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if (ex & wanted) != wanted {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | wanted) as isize);
+        }
+        // Color-key pure magenta RGB(1, 0, 1) -> COLORREF 0x00010001 (invisible background!)
+        SetLayeredWindowAttributes(hwnd, 0x0001_0001, 255, LWA_COLORKEY);
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_toast_colorkey(_title: &str, _cached_hwnd: &mut isize) {}
+
+fn song_toast_anchor(canvas_size: Vec2, ppp: f32) -> Pos2 {
+    let margin_r = 12.0;
+    let margin_b = 14.0;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+        }
+        let right = work.right as f32 / ppp.max(0.5);
+        let bottom = work.bottom as f32 / ppp.max(0.5);
+        return pos2(right - canvas_size.x - margin_r, bottom - canvas_size.y - margin_b);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ppp;
+        pos2(1280.0 - canvas_size.x - margin_r, 720.0 - canvas_size.y - margin_b)
+    }
+}
+
+pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let Some(mut toast) = app.song_toast.take() else {
+        return actions;
+    };
+
+    const ENTRY_S: f32 = 0.55;
+    const HOLD_S: f32 = 4.5;
+    const SNAP_WIPE_S: f32 = 2.0;
+    const PARTICLE_COUNT: usize = 1200;
+    const CHROMA_KEY: Color32 = Color32::from_rgb(1, 0, 1);
+
+    // Extra headroom (top 54px) & right room (82px) so 1200 dust particles drift freely!
+    let card_size = vec2(376.0, 88.0);
+    let pad_left = 4.0;
+    let pad_right = 88.0;
+    let pad_top = 56.0;
+    let pad_bottom = 6.0;
+    let canvas_size = vec2(
+        card_size.x + pad_left + pad_right,
+        card_size.y + pad_top + pad_bottom,
+    );
+
+    let now = std::time::Instant::now();
+    let dt_s = (now - toast.last_frame).as_secs_f32().clamp(0.008, 0.034);
+    toast.last_frame = now;
+
+    let elapsed = toast.shown_at.elapsed().as_secs_f32();
+    if toast.hovered && elapsed > ENTRY_S && elapsed < ENTRY_S + HOLD_S {
+        // Keep the toast open while hovering to interact with controls
+        toast.shown_at = now - Duration::from_secs_f32(ENTRY_S + 0.5);
+    }
+
+    let in_exit = elapsed >= ENTRY_S + HOLD_S;
+    let exit_elapsed = (elapsed - (ENTRY_S + HOLD_S)).max(0.0);
+    let p_exit = (exit_elapsed / SNAP_WIPE_S).clamp(0.0, 1.0);
+    // C1-continuous smoothstep (zero discontinuity/jump at p=0.5)
+    let eased_exit = p_exit * p_exit * (3.0 - 2.0 * p_exit);
+
+    if in_exit && p_exit >= 1.0 && toast.particles.is_empty() {
+        return actions;
+    }
+
+    // Entry: calm smooth Rise & Fade (0.55s cubic ease-out, zero snap)
+    let in_t = (elapsed / ENTRY_S).clamp(0.0_f32, 1.0_f32);
+    let ease_in = 1.0_f32 - (1.0_f32 - in_t).powi(3);
+    let entry_alpha = ease_in;
+    let rise_y = (1.0_f32 - ease_in) * 18.0;
+
+    let ppp = ctx
+        .input(|i| i.viewport().native_pixels_per_point.unwrap_or(1.0))
+        .max(0.5);
+    let vp_pos = song_toast_anchor(canvas_size, ppp);
+    let vp_title = "AURI Now Playing";
+    let vp_id = egui::ViewportId::from_hash_of("auri-glass-song-toast");
+    let builder = egui::ViewportBuilder::default()
+        .with_title(vp_title)
+        .with_decorations(false)
+        .with_transparent(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false)
+        .with_active(false)
+        .with_inner_size(canvas_size)
+        .with_position(vp_pos);
+
+    let mut close_clicked = false;
+    let mut is_hovered = false;
+    let mut body_clicked = false;
+
+    ctx.show_viewport_immediate(vp_id, builder, |ui_ctx, _class| {
+        ui_ctx.request_repaint_after(Duration::from_millis(16));
+        apply_toast_colorkey(vp_title, &mut toast.colorkey_hwnd);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(CHROMA_KEY))
+            .show(ui_ctx, |ui| {
+                // Full canvas cleared to pure chroma-key (100% transparent via Win32 LWA_COLORKEY!)
+                ui.painter().rect_filled(ui.max_rect(), 0.0, CHROMA_KEY);
+
+                let card_origin = pos2(
+                    ui.max_rect().left() + pad_left,
+                    ui.max_rect().top() + pad_top + rise_y,
+                );
+                let rect = Rect::from_min_size(card_origin, card_size);
+                let rounding = 16.0;
+
+                // Sample dominant album-art color (fallback to theme palette)
+                let cover = app.saved.covers.of(&toast.item);
+                let pic = app.art.get(ui_ctx, cover, 64.0);
+                let raw_tint = pic
+                    .map(|p| p.tint)
+                    .unwrap_or_else(|| app.saved.theme_palette.color());
+                let art_col = raw_tint.lerp_to_gamma(app.saved.theme_palette.color(), 0.22);
+                let accent_hi = art_col.lerp_to_gamma(Color32::WHITE, 0.44);
+                let accent_btn = art_col.lerp_to_gamma(app.saved.theme_palette.color(), 0.42);
+
+                let sweep_x = if in_exit {
+                    (eased_exit * rect.width()).clamp(0.0, rect.width())
+                } else {
+                    0.0
+                };
+                let visible_card = if in_exit {
+                    Rect::from_min_max(pos2(rect.left() + sweep_x, rect.top()), rect.right_bottom())
+                } else {
+                    rect
+                };
+
+                // Spawn Thanos Snap particles directly along the [prev_sweep, sweep_x] seam
+                if in_exit && p_exit <= 1.0 {
+                    let target_spawn = ((sweep_x / rect.width()) * PARTICLE_COUNT as f32).round() as usize;
+                    let to_spawn = target_spawn.saturating_sub(toast.spawned_total);
+                    let seam_w = (sweep_x - toast.prev_sweep).max(1.5);
+                    for _ in 0..to_spawn {
+                        let px = toast.prev_sweep + toast_rand(&mut toast.rng_state) * seam_w;
+                        let py = toast_rand(&mut toast.rng_state) * rect.height();
+                        let frac = (px / rect.width()).clamp(0.0, 1.0);
+                        let y_norm = (py / rect.height()) - 0.5;
+                        let is_ember = toast_rand(&mut toast.rng_state) < 0.14;
+                        let color = if is_ember {
+                            art_col.lerp_to_gamma(Color32::WHITE, 0.80)
+                        } else if frac < 0.28 {
+                            art_col.lerp_to_gamma(accent_hi, toast_rand(&mut toast.rng_state) * 0.55)
+                        } else if frac < 0.62 {
+                            art_col
+                                .lerp_to_gamma(Color32::from_rgb(56, 30, 36), 0.35 + toast_rand(&mut toast.rng_state) * 0.35)
+                        } else {
+                            Color32::from_rgb(64, 48, 56)
+                                .lerp_to_gamma(accent_hi, toast_rand(&mut toast.rng_state) * 0.32)
+                        };
+                        toast.particles.push(crate::app::ToastParticle {
+                            x: rect.left() + px,
+                            y: rect.top() + py,
+                            vx: 16.0 + toast_rand(&mut toast.rng_state) * 44.0,
+                            vy: -18.0 - toast_rand(&mut toast.rng_state) * 20.0 + y_norm * 16.0,
+                            size: if is_ember {
+                                1.0 + toast_rand(&mut toast.rng_state) * 1.5
+                            } else {
+                                1.1 + toast_rand(&mut toast.rng_state) * 2.6
+                            },
+                            age: 0.0,
+                            life: 1.1 + toast_rand(&mut toast.rng_state) * 0.9,
+                            phase1: toast_rand(&mut toast.rng_state) * std::f32::consts::TAU,
+                            phase2: toast_rand(&mut toast.rng_state) * std::f32::consts::TAU,
+                            swirl_amp: 8.0 + toast_rand(&mut toast.rng_state) * 16.0,
+                            is_ember,
+                            color,
+                        });
+                    }
+                    toast.spawned_total = toast.spawned_total.max(target_spawn);
+                    toast.prev_sweep = sweep_x;
+                }
+
+                // Draw remaining card clipped to visible_card (100% synced with particle emission!)
+                if visible_card.width() > 1.0 && (!in_exit || p_exit < 1.0) {
+                    let clip_p = ui.painter().with_clip_rect(visible_card);
+                    let card_alpha = if in_exit { 1.0 } else { entry_alpha };
+
+                    // Deep obsidian base
+                    let obs_l = Color32::from_rgb(20, 18, 24);
+                    let obs_r = Color32::from_rgb(13, 13, 18);
+                    let left_col = art_col.lerp_to_gamma(obs_l, 0.34).gamma_multiply(card_alpha);
+                    let mid_col = art_col.lerp_to_gamma(obs_r, 0.68).gamma_multiply(card_alpha);
+                    let right_col = obs_r.gamma_multiply(card_alpha);
+
+                    // True smooth multi-stop vertex-interpolated gradient (ZERO circle banding!)
+                    // First paint solid rounded mask, then blend inner smooth mesh inside rounded inset
+                    clip_p.rect_filled(rect, rounding, left_col);
+                    let mid_x = rect.left() + rect.width() * 0.44;
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(pos2(rect.left(), rect.top()), left_col);
+                    mesh.colored_vertex(pos2(mid_x, rect.top()), mid_col);
+                    mesh.colored_vertex(pos2(rect.right(), rect.top()), right_col);
+                    mesh.colored_vertex(pos2(rect.left(), rect.bottom()), left_col.lerp_to_gamma(obs_l, 0.25));
+                    mesh.colored_vertex(pos2(mid_x, rect.bottom()), mid_col.lerp_to_gamma(obs_r, 0.35));
+                    mesh.colored_vertex(pos2(rect.right(), rect.bottom()), right_col);
+                    mesh.add_triangle(0, 1, 4);
+                    mesh.add_triangle(0, 4, 3);
+                    mesh.add_triangle(1, 2, 5);
+                    mesh.add_triangle(1, 5, 4);
+                    clip_p.add(egui::Shape::mesh(mesh));
+
+                    // Re-key the 4 rounded corners strictly to CHROMA_KEY so zero sharp corners ever appear
+                    let r = rounding;
+                    for (cx, cy, qx, qy) in [
+                        (rect.left(), rect.top(), rect.left() + r, rect.top() + r),
+                        (rect.right(), rect.top(), rect.right() - r, rect.top() + r),
+                        (rect.right(), rect.bottom(), rect.right() - r, rect.bottom() - r),
+                        (rect.left(), rect.bottom(), rect.left() + r, rect.bottom() - r),
+                    ] {
+                        let corner_box = Rect::from_two_pos(pos2(cx, cy), pos2(qx, qy));
+                        let mut cp = egui::epaint::PathShape::convex_polygon(
+                            {
+                                let mut pts = vec![pos2(cx, cy)];
+                                let steps = 10;
+                                let start_ang = if cx == rect.left() && cy == rect.top() {
+                                    std::f32::consts::PI
+                                } else if cx == rect.right() && cy == rect.top() {
+                                    -std::f32::consts::FRAC_PI_2
+                                } else if cx == rect.right() && cy == rect.bottom() {
+                                    0.0
+                                } else {
+                                    std::f32::consts::FRAC_PI_2
+                                };
+                                for s in 0..=steps {
+                                    let a = start_ang + (s as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+                                    pts.push(pos2(qx + a.cos() * r, qy + a.sin() * r));
+                                }
+                                pts
+                            },
+                            CHROMA_KEY,
+                            Stroke::NONE,
+                        );
+                        cp.fill = CHROMA_KEY;
+                        let _ = corner_box;
+                        clip_p.add(egui::Shape::Path(cp));
+                    }
+
+                    // Subtle rounded outer glass border + specular top edge
+                    clip_p.rect_stroke(
+                        rect,
+                        rounding,
+                        Stroke::new(1.0_f32, accent_hi.lerp_to_gamma(Color32::WHITE, 0.2).gamma_multiply(0.30 * card_alpha)),
+                        StrokeKind::Inside,
+                    );
+                    clip_p.line_segment(
+                        [
+                            pos2(rect.left() + rounding, rect.top() + 1.0),
+                            pos2(rect.right() - rounding, rect.top() + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_white_alpha((44.0 * card_alpha) as u8)),
+                    );
+
+                    // Album cover thumbnail
+                    let art_rect = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - 28.0), vec2(56.0, 56.0));
+                    let mut ui_art = ui.new_child(egui::UiBuilder::new().max_rect(art_rect));
+                    ui_art.set_clip_rect(art_rect.intersect(visible_card));
+                    ui_art.set_opacity(card_alpha);
+                    artwork(&mut ui_art, &app.art, cover, art_rect, 10.0);
+                    clip_p.rect_stroke(
+                        art_rect,
+                        10.0,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha((32.0 * card_alpha) as u8)),
+                        StrokeKind::Inside,
+                    );
+
+                    // Right-side playback controls
+                    let ctrl_y = rect.center().y - 1.0;
+                    let next_r = Rect::from_center_size(pos2(rect.right() - 24.0, ctrl_y), vec2(26.0, 26.0));
+                    let play_r = Rect::from_center_size(pos2(next_r.left() - 20.0, ctrl_y), vec2(32.0, 32.0));
+                    let prev_r = Rect::from_center_size(pos2(play_r.left() - 20.0, ctrl_y), vec2(26.0, 26.0));
+
+                    let prev_resp = ui.interact(prev_r, Id::new("toast-prev"), Sense::click());
+                    let play_resp = ui.interact(play_r, Id::new("toast-play"), Sense::click());
+                    let next_resp = ui.interact(next_r, Id::new("toast-next"), Sense::click());
+                    let prev_h = hover_of(ui, &prev_resp);
+                    let play_h = hover_of(ui, &play_resp);
+                    let next_h = hover_of(ui, &next_resp);
+
+                    if prev_h > 0.0 {
+                        clip_p.circle_filled(prev_r.center(), 13.0, Color32::from_white_alpha((26.0 * prev_h * card_alpha) as u8));
+                    }
+                    clip_p.text(
+                        prev_r.center(),
+                        Align2::CENTER_CENTER,
+                        icon::SKIP_BACK,
+                        solid(14.0),
+                        Color32::from_white_alpha(((188.0 + 67.0 * prev_h) * card_alpha) as u8),
+                    );
+                    let play_bg = accent_btn
+                        .lerp_to_gamma(Color32::WHITE, 0.14 * play_h)
+                        .gamma_multiply(card_alpha);
+                    clip_p.circle_filled(play_r.center(), 15.5, play_bg);
+                    clip_p.text(
+                        play_r.center(),
+                        Align2::CENTER_CENTER,
+                        if app.playing() { icon::PAUSE } else { icon::PLAY },
+                        solid(14.0),
+                        Color32::from_white_alpha((255.0 * card_alpha) as u8),
+                    );
+                    if next_h > 0.0 {
+                        clip_p.circle_filled(next_r.center(), 13.0, Color32::from_white_alpha((26.0 * next_h * card_alpha) as u8));
+                    }
+                    clip_p.text(
+                        next_r.center(),
+                        Align2::CENTER_CENTER,
+                        icon::SKIP_FORWARD,
+                        solid(14.0),
+                        Color32::from_white_alpha(((188.0 + 67.0 * next_h) * card_alpha) as u8),
+                    );
+
+                    // Close button on hover
+                    let close_r = Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + 14.0), vec2(20.0, 20.0));
+                    let close_resp = ui.interact(close_r, Id::new("toast-close"), Sense::click());
+                    is_hovered = ui_ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| rect.contains(pos)));
+                    if is_hovered || close_resp.hovered() {
+                        let ch = hover_of(ui, &close_resp);
+                        if ch > 0.0 {
+                            clip_p.circle_filled(close_r.center(), 9.0, Color32::from_white_alpha((32.0 * ch * card_alpha) as u8));
+                        }
+                        clip_p.text(
+                            close_r.center(),
+                            Align2::CENTER_CENTER,
+                            icon::X,
+                            glyph(10.5),
+                            Color32::from_white_alpha(((165.0 + 90.0 * ch) * card_alpha) as u8),
+                        );
+                    }
+
+                    // Text stack clipped to visible_card
+                    let text_l = art_rect.right() + 12.0;
+                    let text_w = (prev_r.left() - 10.0 - text_l).max(60.0);
+                    let mut ui_txt = ui.new_child(egui::UiBuilder::new().max_rect(visible_card));
+                    ui_txt.set_clip_rect(visible_card);
+                    let kicker = if app.playing() { "NOW PLAYING" } else { "PAUSED" };
+                    label(
+                        &ui_txt,
+                        pos2(text_l, rect.center().y - 19.0),
+                        Align2::LEFT_CENTER,
+                        kicker,
+                        bold(9.5),
+                        accent_hi.gamma_multiply(card_alpha),
+                        text_w,
+                    );
+                    label(
+                        &ui_txt,
+                        pos2(text_l, rect.center().y - 2.0),
+                        Align2::LEFT_CENTER,
+                        &toast.item.title,
+                        bold(14.0),
+                        Color32::from_white_alpha((255.0 * card_alpha) as u8),
+                        text_w,
+                    );
+                    label(
+                        &ui_txt,
+                        pos2(text_l, rect.center().y + 16.0),
+                        Align2::LEFT_CENTER,
+                        &toast.item.subtitle,
+                        sans(11.5),
+                        Color32::from_rgba_unmultiplied(196, 198, 210, (215.0 * card_alpha) as u8),
+                        text_w,
+                    );
+
+                    // Sleek bottom progress bar
+                    let p_dur = app.player.duration_ms();
+                    let dur = if p_dur > 0 {
+                        p_dur
+                    } else {
+                        parse_duration_str_to_ms(&toast.item.duration).unwrap_or(0)
+                    };
+                    let frac = if dur > 0 {
+                        (app.player.position_ms() as f32 / dur as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let track_r = Rect::from_min_max(
+                        pos2(rect.left() + rounding * 0.65, rect.bottom() - 4.0),
+                        pos2(rect.right() - rounding * 0.65, rect.bottom() - 1.2),
+                    );
+                    clip_p.rect_filled(track_r, 1.5, Color32::from_white_alpha((32.0 * card_alpha) as u8));
+                    let fill_w = track_r.width() * frac;
+                    if fill_w > 1.0 {
+                        clip_p.rect_filled(
+                            Rect::from_min_size(track_r.min, vec2(fill_w, track_r.height())),
+                            1.5,
+                            accent_hi.gamma_multiply(card_alpha),
+                        );
+                    }
+
+                    let card_resp = ui.interact(rect, Id::new("glass-toast-card"), Sense::click());
+                    if prev_resp.clicked() {
+                        actions.push(Action::Previous);
+                    }
+                    if play_resp.clicked() {
+                        actions.push(Action::Toggle);
+                    }
+                    if next_resp.clicked() {
+                        actions.push(Action::Next);
+                    }
+                    if close_resp.clicked() {
+                        close_clicked = true;
+                    } else if card_resp.clicked()
+                        && !prev_resp.clicked()
+                        && !play_resp.clicked()
+                        && !next_resp.clicked()
+                    {
+                        body_clicked = true;
+                    }
+                }
+
+                // Update & draw swirling Thanos Snap dust particles cleanly over transparent canvas
+                let pp = ui.painter();
+                toast.particles.retain_mut(|pt| {
+                    pt.age += dt_s;
+                    if pt.age >= pt.life {
+                        return false;
+                    }
+                    let u = pt.age / pt.life;
+                    let gust_x = (pt.age * 2.1 + pt.phase1).sin() * pt.swirl_amp * 0.6;
+                    let gust_y = (pt.age * 2.6 + pt.phase2).cos() * pt.swirl_amp;
+                    let drag = if u < 0.25 { 1.0 } else { 0.986 };
+                    pt.vx *= drag;
+                    pt.vy *= 0.992;
+                    pt.x += (pt.vx + gust_x) * dt_s;
+                    pt.y += (pt.vy + gust_y) * dt_s;
+
+                    let a = if pt.is_ember {
+                        ((1.0 - u.powf(1.5)) * (0.7 + 0.3 * (pt.age * 12.0 + pt.phase1).sin())).clamp(0.0, 1.0)
+                    } else {
+                        (1.0 - u.powf(1.55)).clamp(0.0, 1.0)
+                    };
+                    let s = pt.size * (0.35 + 0.65 * a);
+                    let col = pt.color.gamma_multiply(a);
+                    if pt.is_ember {
+                        pp.circle_filled(pos2(pt.x, pt.y), s * 0.65, col);
+                    } else {
+                        pp.rect_filled(Rect::from_center_size(pos2(pt.x, pt.y), vec2(s, s)), 0.0, col);
+                    }
+                    true
+                });
+            });
+    });
+
+    toast.hovered = is_hovered;
+    if close_clicked {
+        app.song_toast = None;
+    } else if body_clicked {
+        app.song_toast = None;
+        app.hidden_in_tray = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    } else {
+        app.song_toast = Some(toast);
+    }
+
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

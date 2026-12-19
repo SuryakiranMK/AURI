@@ -98,6 +98,7 @@ mod implementation {
 
     /// Queues a song-change balloon (title, artist). Shown only while the
     /// tray icon is visible.
+    #[allow(dead_code)]
     pub fn notify_song(title: &str, subtitle: &str) {
         let cell = BALLOON.get_or_init(Mutex::default);
         if let Ok(mut pending) = cell.lock() {

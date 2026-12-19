@@ -1846,6 +1846,35 @@ pub enum Event {
     LocalLibraryScanned(usize),
 }
 
+#[derive(Clone, Debug)]
+pub struct ToastParticle {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub size: f32,
+    pub age: f32,
+    pub life: f32,
+    pub phase1: f32,
+    pub phase2: f32,
+    pub swirl_amp: f32,
+    pub is_ember: bool,
+    pub color: egui::Color32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SongToast {
+    pub item: Item,
+    pub shown_at: Instant,
+    pub hovered: bool,
+    pub particles: Vec<ToastParticle>,
+    pub prev_sweep: f32,
+    pub spawned_total: usize,
+    pub rng_state: u64,
+    pub last_frame: Instant,
+    pub colorkey_hwnd: isize,
+}
+
 pub struct PendingPlay {
     pub item: Item,
     pub accumulated_ms: u64,
@@ -1929,6 +1958,7 @@ pub struct App {
     pub icon_bound: bool,
     /// Last track a song notification was shown for.
     pub last_notified_track: Option<String>,
+    pub song_toast: Option<SongToast>,
     /// Instant search suggestions for the live dropdown.
     pub suggestions: Vec<String>,
     /// The query the current suggestions belong to (stale replies drop out).
@@ -2153,6 +2183,7 @@ impl App {
             force_quit: false,
             icon_bound: false,
             last_notified_track: None,
+            song_toast: None,
             suggestions: Vec::new(),
             suggestions_query: String::new(),
             last_listen_tick: None,
@@ -2243,6 +2274,23 @@ impl App {
             });
         }
         app
+    }
+
+    pub fn trigger_song_toast(&mut self, item: &Item) {
+        let now = Instant::now();
+        let seed = now.elapsed().as_nanos() as u64 ^ item.video_id.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |a, b| a.rotate_left(7) ^ b as u64);
+        self.song_toast = Some(SongToast {
+            item: item.clone(),
+            shown_at: now,
+            hovered: false,
+            particles: Vec::with_capacity(1200),
+            prev_sweep: 0.0,
+            spawned_total: 0,
+            rng_state: seed.max(1),
+            last_frame: now,
+            colorkey_hwnd: 0,
+        });
+        self.last_notified_track = Some(item.video_id.clone());
     }
 
     fn notify(&mut self, text: impl Into<String>) {
@@ -2845,8 +2893,8 @@ impl App {
                 }
             });
         }
-        if self.hidden_in_tray && self.saved.song_notifications {
-            crate::tray::notify_song(&item.title, &item.subtitle);
+        if self.saved.song_notifications {
+            self.trigger_song_toast(&item);
         }
         if self.saved.history_enabled {
             self.pending_play = Some(PendingPlay {
@@ -5461,6 +5509,10 @@ impl eframe::App for App {
         } else {
             actions.extend(ui::draw(self, ctx));
         }
+        if self.song_toast.is_some() && !self.in_game_mode {
+            actions.extend(ui::draw_song_toast(self, ctx));
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         for action in actions {
             self.apply(action);
         }
@@ -5556,18 +5608,18 @@ impl eframe::App for App {
             };
             discord.show(track, headline, name, position_ms, duration_ms, fmt, playing, party);
         }
-        // Song-change balloon via the tray icon.
-        #[cfg(windows)]
+        // Song-change custom AURI glass toast notification (fires whenever the song changes).
         if self.saved.song_notifications {
             let id = item.map(|it| it.video_id.clone());
-            if playing && id.is_some() && id != self.last_notified_track {
+            if id.is_some() && id != self.last_notified_track {
                 if let Some(it) = item {
-                    crate::tray::notify_song(&it.title, &it.subtitle);
+                    let it_clone = it.clone();
+                    self.trigger_song_toast(&it_clone);
                 }
-                self.last_notified_track = id;
             }
         } else if self.last_notified_track.is_some() {
             self.last_notified_track = None;
+            self.song_toast = None;
         }
     }
 
