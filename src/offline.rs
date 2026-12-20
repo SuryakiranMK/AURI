@@ -18,6 +18,7 @@ const LOCAL_AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "m4a", "opus", "ogg"];
 pub enum OfflineSource {
     Downloaded,
     LocalFile,
+    ArchiveFlac,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,10 +59,16 @@ impl OfflineTrack {
         Item {
             title: self.title.clone(),
             subtitle,
-            extra: if self.source == OfflineSource::LocalFile {
-                "Local".to_owned()
-            } else {
-                "Offline".to_owned()
+            extra: match self.source {
+                OfflineSource::LocalFile => {
+                    if self.ext.eq_ignore_ascii_case("flac") {
+                        "FLAC · Local".to_owned()
+                    } else {
+                        "Local".to_owned()
+                    }
+                }
+                OfflineSource::ArchiveFlac => "FLAC · Archive".to_owned(),
+                OfflineSource::Downloaded => "Offline".to_owned(),
             },
             duration: self.duration_str.clone(),
             thumb: self.art_url.clone(),
@@ -155,6 +162,12 @@ pub fn get_offline_audio_dir() -> PathBuf {
     dir
 }
 
+pub fn get_offline_flac_dir() -> PathBuf {
+    let dir = get_offline_dir().join("flac");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn get_offline_art_dir() -> PathBuf {
     let dir = get_offline_dir().join("art");
     let _ = std::fs::create_dir_all(&dir);
@@ -217,6 +230,25 @@ fn hash_hex16(input: &str) -> String {
 
 pub fn is_local_id(id: &str) -> bool {
     id.starts_with("local:")
+}
+
+pub fn is_archive_id(id: &str) -> bool {
+    id.starts_with("archive:")
+}
+
+pub fn archive_track_id(identifier: &str, filename: &str) -> String {
+    format!("archive:{}", hash_hex16(&format!("{identifier}/{filename}")))
+}
+
+pub fn is_flac_track(id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    store()
+        .read()
+        .ok()
+        .and_then(|g| g.tracks.get(id).map(|t| t.ext.eq_ignore_ascii_case("flac")))
+        .unwrap_or(false)
 }
 
 pub fn is_track_offline(id: &str) -> bool {
@@ -358,7 +390,7 @@ pub fn offline_counts() -> (usize, usize, usize) {
     for t in guard.tracks.values() {
         if Path::new(&t.audio_path).is_file() {
             match t.source {
-                OfflineSource::Downloaded => downloaded += 1,
+                OfflineSource::Downloaded | OfflineSource::ArchiveFlac => downloaded += 1,
                 OfflineSource::LocalFile => local += 1,
             }
         }
@@ -366,10 +398,57 @@ pub fn offline_counts() -> (usize, usize, usize) {
     (downloaded, local, guard.playlists.len())
 }
 
+pub fn flac_count() -> usize {
+    let Ok(guard) = store().read() else { return 0 };
+    guard
+        .tracks
+        .values()
+        .filter(|t| t.ext.eq_ignore_ascii_case("flac") && Path::new(&t.audio_path).is_file())
+        .count()
+}
+
+pub fn archive_flac_count() -> usize {
+    let Ok(guard) = store().read() else { return 0 };
+    guard
+        .tracks
+        .values()
+        .filter(|t| t.source == OfflineSource::ArchiveFlac && Path::new(&t.audio_path).is_file())
+        .count()
+}
+
+pub fn archive_flac_size_bytes() -> u64 {
+    let Ok(guard) = store().read() else { return 0 };
+    guard
+        .tracks
+        .values()
+        .filter(|t| t.source == OfflineSource::ArchiveFlac && Path::new(&t.audio_path).is_file())
+        .map(|t| t.size_bytes)
+        .sum()
+}
+
+pub fn clear_archive_flac() {
+    let mut guard = store().write().unwrap();
+    let ids: Vec<String> = guard
+        .tracks
+        .iter()
+        .filter(|(_, t)| t.source == OfflineSource::ArchiveFlac)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        if let Some(t) = guard.tracks.remove(&id) {
+            let _ = std::fs::remove_file(&t.audio_path);
+            if let Some(art) = &t.art_path {
+                let _ = std::fs::remove_file(art);
+            }
+        }
+    }
+    save_index(&guard);
+}
+
 pub fn remove_offline_track(id: &str) {
     let mut guard = store().write().unwrap();
     if let Some(removed) = guard.tracks.remove(id) {
-        if removed.source == OfflineSource::Downloaded {
+        if matches!(removed.source, OfflineSource::Downloaded | OfflineSource::ArchiveFlac) {
             let _ = std::fs::remove_file(&removed.audio_path);
         } else {
             guard.local_files.retain(|p| p != &removed.audio_path);
@@ -865,12 +944,14 @@ pub struct DownloadProgress {
 }
 
 const DL_RANGE_BYTES: u64 = 1024 * 1024;
+const FLAC_RANGE_BYTES: u64 = 4 * 1024 * 1024;
 const DL_WORKERS: usize = 3;
 
 #[derive(Clone)]
 struct DownloadJob {
     item: Item,
     playlist_id: Option<String>,
+    archive: Option<crate::archive::ArchiveTrack>,
 }
 
 struct DownloadQueueState {
@@ -948,10 +1029,52 @@ impl DownloadManager {
             g.queue.push_back(DownloadJob {
                 item,
                 playlist_id: None,
+                archive: None,
             });
             g.progress.queued_count = g.queue.len();
             cvar.notify_all();
         }
+    }
+
+    pub fn enqueue_archive_track(&self, track: crate::archive::ArchiveTrack) {
+        self.enqueue_archive_tracks(vec![track]);
+    }
+
+    pub fn enqueue_archive_tracks(&self, tracks: Vec<crate::archive::ArchiveTrack>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        if g.queue.is_empty() && g.active_jobs.is_empty() {
+            g.progress.completed_count = 0;
+            g.progress.failed_count = 0;
+        }
+        g.cancelled = false;
+        for track in tracks {
+            let id = archive_track_id(&track.identifier, &track.filename);
+            if is_track_offline(&id) {
+                continue;
+            }
+            if g.queued_ids.insert(id.clone()) {
+                let item = Item {
+                    title: track.title.clone(),
+                    subtitle: track.artist.clone(),
+                    extra: track.format_label.clone(),
+                    duration: format_duration(track.duration_secs),
+                    thumb: track.thumb_url.clone(),
+                    video_id: id,
+                    ..Item::default()
+                };
+                g.queue.push_back(DownloadJob {
+                    item,
+                    playlist_id: None,
+                    archive: Some(track),
+                });
+            }
+        }
+        g.progress.queued_count = g.queue.len();
+        cvar.notify_all();
     }
 
     pub fn enqueue_playlist(
@@ -1005,6 +1128,7 @@ impl DownloadManager {
                 g.queue.push_back(DownloadJob {
                     item: song,
                     playlist_id: Some(playlist_id.clone()),
+                    archive: None,
                 });
             }
         }
@@ -1152,7 +1276,11 @@ fn download_worker(
         let lrclib = force_lrclib.load(std::sync::atomic::Ordering::Relaxed);
         let latin = prefer_latin.load(std::sync::atomic::Ordering::Relaxed);
 
-        let res = process_download_job(&state, &yt, &agent, &job.item, low, lrclib, latin, &ctx);
+        let res = if let Some(arch) = &job.archive {
+            process_archive_flac_job(&state, &agent, arch, &job.item.video_id, &ctx)
+        } else {
+            process_download_job(&state, &yt, &agent, &job.item, low, lrclib, latin, &ctx)
+        };
 
         let mut promote_playlist: Option<OfflinePlaylist> = None;
         {
@@ -1515,6 +1643,164 @@ fn process_download_job(
         });
     }
 
+    Ok(())
+}
+
+fn is_valid_flac_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < 4096 {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"fLaC"
+}
+
+fn process_archive_flac_job(
+    state: &Arc<(Mutex<DownloadQueueState>, Condvar)>,
+    agent: &ureq::Agent,
+    track: &crate::archive::ArchiveTrack,
+    id: &str,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    if is_track_offline(id) {
+        return Ok(());
+    }
+    if state.0.lock().unwrap().cancelled {
+        return Err("Cancelled".to_owned());
+    }
+
+    let safe_base: String = format!("{} - {}", track.artist, track.title)
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let short_hash = id.strip_prefix("archive:").unwrap_or(id);
+    let safe_name = format!("{} [{}]", safe_base.trim().trim_matches('.'), short_hash);
+    let part_path = get_offline_flac_dir().join(format!("{safe_name}.flac.part"));
+    let dest_path = get_offline_flac_dir().join(format!("{safe_name}.flac"));
+
+    // Automatic resume if an interrupted .part file exists
+    let mut done = std::fs::metadata(&part_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let total = track.size_bytes;
+    let mut last_paint = std::time::Instant::now();
+    update_job_progress(state, id, done, total, ctx, &mut last_paint);
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(done > 0)
+        .write(true)
+        .open(&part_path)
+        .map_err(|e| format!("Open FLAC part failed: {e}"))?;
+
+    let mut buf = [0u8; 128 * 1024];
+    if total > 0 && done < total {
+        while done < total {
+            if state.0.lock().unwrap().cancelled {
+                return Err("Cancelled".to_owned());
+            }
+            let from = done;
+            let to = (from + FLAC_RANGE_BYTES).min(total) - 1;
+            let range_hdr = format!("bytes={from}-{to}");
+            let resp = agent
+                .get(&track.download_url)
+                .set("Range", &range_hdr)
+                .call()
+                .map_err(|e| format!("FLAC chunk failed ({from}-{to}): {e}"))?;
+            let status = resp.status();
+            let mut reader = resp.into_reader();
+            let mut read_this_chunk = 0u64;
+            loop {
+                if state.0.lock().unwrap().cancelled {
+                    return Err("Cancelled".to_owned());
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("FLAC read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("FLAC write failed: {e}"))?;
+                read_this_chunk += n as u64;
+                done += n as u64;
+                update_job_progress(state, id, done, total, ctx, &mut last_paint);
+            }
+            // If server ignored Range (200 OK instead of 206), we got the whole file in one pass
+            if status == 200 || read_this_chunk == 0 {
+                break;
+            }
+        }
+    } else if total == 0 {
+        let resp = agent
+            .get(&track.download_url)
+            .call()
+            .map_err(|e| format!("FLAC download failed: {e}"))?;
+        let mut reader = resp.into_reader();
+        loop {
+            if state.0.lock().unwrap().cancelled {
+                return Err("Cancelled".to_owned());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("FLAC read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("FLAC write failed: {e}"))?;
+            done += n as u64;
+            update_job_progress(state, id, done, total, ctx, &mut last_paint);
+        }
+    }
+
+    file.flush().ok();
+    drop(file);
+
+    if !is_valid_flac_file(&part_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file is not a valid FLAC".to_owned());
+    }
+    std::fs::rename(&part_path, &dest_path).map_err(|e| format!("Rename FLAC failed: {e}"))?;
+
+    let size_bytes = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+    let probed_dur = probe_audio_duration_secs(&dest_path, "flac");
+    let duration_secs = if probed_dur > 0 {
+        probed_dur
+    } else {
+        track.duration_secs
+    };
+    let art_path = download_and_pin_art(agent, id, &track.thumb_url);
+
+    let off_track = OfflineTrack {
+        id: id.to_owned(),
+        source: OfflineSource::ArchiveFlac,
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration_secs,
+        duration_str: format_duration(duration_secs),
+        audio_path: dest_path.to_string_lossy().to_string(),
+        art_path,
+        art_url: track.thumb_url.clone(),
+        ext: "flac".to_owned(),
+        size_bytes,
+        added_at: now_unix(),
+        lyrics: None,
+    };
+    {
+        let mut idx = store().write().unwrap();
+        idx.tracks.insert(id.to_owned(), off_track);
+        save_index(&idx);
+    }
     Ok(())
 }
 

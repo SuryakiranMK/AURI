@@ -1117,6 +1117,8 @@ pub struct Saved {
     pub close_to_game_mode: bool,
     #[serde(default = "default_false")]
     pub song_notifications: bool,
+    #[serde(default)]
+    pub toast_bg_style: ToastBgStyle,
     #[serde(default = "default_false")]
     pub launch_on_startup: bool,
     #[serde(default = "default_true")]
@@ -1441,6 +1443,7 @@ impl Default for Saved {
             close_to_tray: true,
             close_to_game_mode: true,
             song_notifications: false,
+            toast_bg_style: ToastBgStyle::default(),
             launch_on_startup: false,
             history_enabled: true,
             home_filter: default_home_filter(),
@@ -1571,6 +1574,13 @@ fn share_link(item: &Item) -> String {
     String::new()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToastBgStyle {
+    #[default]
+    FrostedAurora,
+    NeonCornerHalos,
+}
+
 #[derive(Clone)]
 pub enum Action {
     Go(Route),
@@ -1681,6 +1691,13 @@ pub enum Action {
     RemoveLocalFolder(String),
     ToggleOfflineMode(bool),
     SetDownloadQualityLow(bool),
+    ArchiveSearch(String),
+    ArchiveOpenItem(crate::archive::ArchiveItem),
+    ArchiveBack,
+    ArchiveDownloadTrack(crate::archive::ArchiveTrack),
+    ArchiveDownloadAll(Vec<crate::archive::ArchiveTrack>),
+    ClearArchiveFlac,
+    OpenFlacDir,
     SetMiniBackground(MiniBackground),
     SetMiniGrain(bool),
     SetMiniGrainStrength(f32),
@@ -1743,6 +1760,7 @@ pub enum Action {
     SetCloseToGameMode(bool),
     #[allow(dead_code)]
     SetSongNotifications(bool),
+    SetToastBgStyle(ToastBgStyle),
     #[allow(dead_code)]
     SetLaunchOnStartup(bool),
     RestoreFromTray,
@@ -1844,6 +1862,8 @@ pub enum Event {
     Suggestions { query: String, list: Vec<String> },
     NetStatus(bool),
     LocalLibraryScanned(usize),
+    ArchiveSearchResults(String, Result<Vec<crate::archive::ArchiveItem>, String>),
+    ArchiveItemTracks(String, Result<Vec<crate::archive::ArchiveTrack>, String>),
 }
 
 #[derive(Clone, Debug)]
@@ -1873,6 +1893,7 @@ pub struct SongToast {
     pub rng_state: u64,
     pub last_frame: Instant,
     pub colorkey_hwnd: isize,
+    pub first_painted: bool,
 }
 
 pub struct PendingPlay {
@@ -2004,6 +2025,13 @@ pub struct App {
     pub auto_offline: bool,
     pub last_net_probe: Instant,
     pub net_probe_inflight: bool,
+    pub archive_query: String,
+    pub archive_results: Vec<crate::archive::ArchiveItem>,
+    pub archive_loading: bool,
+    pub archive_error: Option<String>,
+    pub archive_selected: Option<crate::archive::ArchiveItem>,
+    pub archive_tracks: Vec<crate::archive::ArchiveTrack>,
+    pub archive_tracks_loading: bool,
     restart: Option<PathBuf>,
 }
 
@@ -2220,6 +2248,13 @@ impl App {
             auto_offline: false,
             last_net_probe: Instant::now(),
             net_probe_inflight: false,
+            archive_query: String::new(),
+            archive_results: Vec::new(),
+            archive_loading: false,
+            archive_error: None,
+            archive_selected: None,
+            archive_tracks: Vec::new(),
+            archive_tracks_loading: false,
             restart: None,
         };
         if !crate::offline::snapshot_local_folders().is_empty()
@@ -2278,6 +2313,19 @@ impl App {
 
     pub fn trigger_song_toast(&mut self, item: &Item) {
         let now = Instant::now();
+        // If the toast is already visible, swap the track in place without re-running the entry slide.
+        if let Some(existing) = self.song_toast.as_mut() {
+            if existing.first_painted {
+                existing.item = item.clone();
+                existing.shown_at = now - Duration::from_secs_f32(0.95);
+                existing.particles.clear();
+                existing.prev_sweep = 0.0;
+                existing.spawned_total = 0;
+                self.last_notified_track = Some(item.video_id.clone());
+                self.ctx.request_repaint();
+                return;
+            }
+        }
         let seed = now.elapsed().as_nanos() as u64 ^ item.video_id.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |a, b| a.rotate_left(7) ^ b as u64);
         self.song_toast = Some(SongToast {
             item: item.clone(),
@@ -2289,8 +2337,10 @@ impl App {
             rng_state: seed.max(1),
             last_frame: now,
             colorkey_hwnd: 0,
+            first_painted: false,
         });
         self.last_notified_track = Some(item.video_id.clone());
+        self.ctx.request_repaint();
     }
 
     fn notify(&mut self, text: impl Into<String>) {
@@ -2440,6 +2490,19 @@ impl App {
                 title: "Offline Playlists & Albums".to_owned(),
                 layout: crate::ytm::Layout::Cards,
                 items: playlists.iter().map(|p| p.to_item()).collect(),
+            });
+        }
+
+        let flac_tracks: Vec<Item> = tracks
+            .iter()
+            .filter(|t| t.ext.eq_ignore_ascii_case("flac"))
+            .map(|t| t.to_item())
+            .collect();
+        if !flac_tracks.is_empty() {
+            sections.push(Section {
+                title: "Lossless FLAC".to_owned(),
+                layout: crate::ytm::Layout::Tracks,
+                items: flac_tracks,
             });
         }
 
@@ -3260,6 +3323,40 @@ impl App {
                     }
                     if count > 0 {
                         crate::log_info!("Offline", "Local library scan complete: {count} tracks indexed");
+                    }
+                }
+                Event::ArchiveSearchResults(query, res) => {
+                    if query == self.archive_query {
+                        self.archive_loading = false;
+                        match res {
+                            Ok(items) => {
+                                self.archive_results = items;
+                                self.archive_error = None;
+                            }
+                            Err(e) => {
+                                self.archive_results.clear();
+                                self.archive_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                Event::ArchiveItemTracks(identifier, res) => {
+                    if self
+                        .archive_selected
+                        .as_ref()
+                        .is_some_and(|it| it.identifier == identifier)
+                    {
+                        self.archive_tracks_loading = false;
+                        match res {
+                            Ok(tracks) => {
+                                self.archive_tracks = tracks;
+                                self.archive_error = None;
+                            }
+                            Err(e) => {
+                                self.archive_tracks.clear();
+                                self.archive_error = Some(e);
+                            }
+                        }
                     }
                 }
                 Event::Suggestions { query, list } => {
@@ -4370,6 +4467,71 @@ impl App {
                     "Download quality: High (160 kbps Opus)"
                 });
             }
+            Action::ArchiveSearch(query) => {
+                let q = query.trim().to_owned();
+                self.archive_query = q.clone();
+                self.archive_selected = None;
+                self.archive_tracks.clear();
+                self.archive_error = None;
+                if q.is_empty() {
+                    self.archive_results.clear();
+                    self.archive_loading = false;
+                } else if self.is_offline() {
+                    self.archive_loading = false;
+                    self.archive_error = Some("Offline Mode is active.".to_owned());
+                } else {
+                    self.archive_loading = true;
+                    let agent = self.yt.agent.clone();
+                    let sender = self.sender.clone();
+                    let ctx = self.ctx.clone();
+                    std::thread::spawn(move || {
+                        let res = crate::archive::search_flac(&agent, &q);
+                        let _ = sender.send(Event::ArchiveSearchResults(q, res));
+                        ctx.request_repaint();
+                    });
+                }
+            }
+            Action::ArchiveOpenItem(item) => {
+                let id = item.identifier.clone();
+                self.archive_selected = Some(item.clone());
+                self.archive_tracks.clear();
+                self.archive_error = None;
+                self.archive_tracks_loading = true;
+                let agent = self.yt.agent.clone();
+                let sender = self.sender.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let res = crate::archive::fetch_item_tracks(&agent, &item);
+                    let _ = sender.send(Event::ArchiveItemTracks(id, res));
+                    ctx.request_repaint();
+                });
+            }
+            Action::ArchiveBack => {
+                self.archive_selected = None;
+                self.archive_tracks.clear();
+                self.archive_tracks_loading = false;
+                self.archive_error = None;
+            }
+            Action::ArchiveDownloadTrack(track) => {
+                let title = track.title.clone();
+                self.download_manager.enqueue_archive_track(track);
+                self.notify(format!("Downloading FLAC: '{title}'"));
+            }
+            Action::ArchiveDownloadAll(tracks) => {
+                let count = tracks.len();
+                if count > 0 {
+                    self.download_manager.enqueue_archive_tracks(tracks);
+                    self.notify(format!("Queued {count} FLAC tracks for download"));
+                }
+            }
+            Action::ClearArchiveFlac => {
+                crate::offline::clear_archive_flac();
+                self.notify("Cleared Archive FLAC downloads");
+            }
+            Action::OpenFlacDir => {
+                let dir = crate::offline::get_offline_flac_dir();
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            }
             Action::SetMiniBackground(bg) => {
                 self.saved.mini_bg = bg;
             }
@@ -4726,6 +4888,9 @@ impl App {
             Action::SetSongNotifications(val) => {
                 self.saved.song_notifications = val;
                 self.refresh_tray_visibility();
+            }
+            Action::SetToastBgStyle(style) => {
+                self.saved.toast_bg_style = style;
             }
             Action::SetLaunchOnStartup(val) => {
                 self.saved.launch_on_startup = val;

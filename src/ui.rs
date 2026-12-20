@@ -2927,6 +2927,15 @@ fn track_row_with_meta(
         }
         label(ui, pos2(right, mid), Align2::RIGHT_CENTER, &item.duration, sans(13.0), MUTED, 60.0);
         right -= 52.0;
+        if crate::offline::is_flac_track(&item.video_id) {
+            let pill_r = Rect::from_center_size(pos2(right - 18.0, mid), vec2(34.0, 16.0));
+            ui.painter().rect_filled(pill_r, 4.0, Color32::from_rgb(56, 189, 248).gamma_multiply(0.18));
+            ui.painter().rect_stroke(pill_r, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248).gamma_multiply(0.45)), StrokeKind::Inside);
+            ui.painter().text(pill_r.center(), Align2::CENTER_CENTER, "FLAC", bold(8.5), Color32::from_rgb(125, 211, 252));
+            let f_resp = ui.interact(pill_r, response.id.with("flac-pill"), Sense::hover());
+            describe(&f_resp, "Lossless FLAC audio");
+            right -= 40.0;
+        }
         if crate::offline::is_track_offline(&item.video_id) {
             let is_local = crate::offline::is_local_id(&item.video_id);
             let badge_col = if is_local { accent } else { Color32::from_rgb(74, 222, 128) };
@@ -3265,11 +3274,23 @@ fn paint_hero_mosaic(ui: &Ui, art: &Art, cells: &[String], rect: Rect) {
     }
 }
 
+struct HeroDownload {
+    id: String,
+    title: String,
+    author: String,
+    art_url: String,
+    is_album: bool,
+    off_done: usize,
+    off_total: usize,
+    is_downloading: bool,
+}
+
 struct HeroMenu<'a> {
     songs: &'a [Item],
     find_key: Id,
     pinned: Option<bool>,
     allow_share: bool,
+    download: Option<HeroDownload>,
 }
 
 fn playlist_menu_actions(ui: &mut Ui, cx: &mut Cx, header: &Item, menu: &HeroMenu<'_>) {
@@ -3457,6 +3478,78 @@ fn hero(
         at.x = slot.right() + 10.0;
     }
     if let Some(menu) = menu {
+        if let Some(dl) = &menu.download {
+            let dl_slot = Rect::from_min_size(at, Vec2::splat(42.0));
+            let all_done = dl.off_total > 0 && dl.off_done == dl.off_total;
+            if all_done {
+                let resp = ui.interact(dl_slot, ui.id().with("hero-dl-done"), Sense::hover());
+                ui.painter().text(
+                    dl_slot.center(),
+                    Align2::CENTER_CENTER,
+                    icon::CHECK,
+                    bold(19.0),
+                    Color32::from_rgb(74, 222, 128),
+                );
+                describe(&resp, &format!("Downloaded offline ({}/{})", dl.off_done, dl.off_total));
+            } else if dl.is_downloading {
+                ui.ctx().request_repaint();
+                let t = ui.input(|i| i.time) as f32;
+                let center = dl_slot.center();
+                let r = 11.5;
+                let a0 = t * 5.0;
+                let sweep = std::f32::consts::PI * 1.25;
+                let segs = 18;
+                let pts: Vec<Pos2> = (0..=segs)
+                    .map(|k| {
+                        let a = a0 + (k as f32 / segs as f32) * sweep;
+                        pos2(center.x + a.cos() * r, center.y + a.sin() * r)
+                    })
+                    .collect();
+                ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8_f32, accent)));
+                let bounce_y = (t * 6.0).sin() * 1.8;
+                ui.painter().text(
+                    pos2(center.x, center.y + bounce_y),
+                    Align2::CENTER_CENTER,
+                    icon::ARROW_DOWN,
+                    glyph(13.5),
+                    accent,
+                );
+                let resp = ui.interact(dl_slot, ui.id().with("hero-dl-busy"), Sense::hover());
+                let hint = if dl.off_done > 0 {
+                    format!("Downloading ({}/{})...", dl.off_done, dl.off_total)
+                } else {
+                    "Downloading playlist...".to_owned()
+                };
+                describe(&resp, &hint);
+            } else {
+                let hint = if dl.off_done > 0 {
+                    format!("Download remaining ({}/{})", dl.off_done, dl.off_total)
+                } else {
+                    format!("Download all ({})", dl.off_total)
+                };
+                if icon_button(
+                    ui,
+                    dl_slot,
+                    ui.id().with("hero-dl"),
+                    icon::ARROW_DOWN,
+                    glyph(19.0),
+                    MUTED,
+                    &hint,
+                )
+                .clicked()
+                {
+                    cx.out.push(Action::DownloadPlaylist {
+                        id: dl.id.clone(),
+                        title: dl.title.clone(),
+                        author: dl.author.clone(),
+                        art_url: dl.art_url.clone(),
+                        is_album: dl.is_album,
+                        items: menu.songs.to_vec(),
+                    });
+                }
+            }
+            at.x = dl_slot.right() + 6.0;
+        }
         let more_slot = Rect::from_min_size(at, Vec2::splat(42.0));
         let more_resp = icon_button(
             ui,
@@ -4049,99 +4142,50 @@ fn custom_playlist_page(ui: &mut Ui, cx: &mut Cx, pl: &CustomPlaylist) {
         subtitle: count,
         ..Item::default()
     };
+    let pl_track_ids: Vec<String> = pl.songs.iter().map(|s| s.video_id.clone()).collect();
+    let (off_done, off_total) = crate::offline::playlist_offline_counts(&pl_track_ids);
+    let dl_all_done = off_total > 0 && off_done == off_total;
+    let is_downloading = cx.active_playlists.contains(&pl.id);
     let find_key = Id::new(("pl-find", &pl.id));
     let menu = (!pl.songs.is_empty()).then_some(HeroMenu {
         songs: &pl.songs,
         find_key,
         pinned: None,
         allow_share: false,
+        download: Some(HeroDownload {
+            id: pl.id.clone(),
+            title: pl.name.clone(),
+            author: "Custom Playlist".to_owned(),
+            art_url: pl.songs.first().map(|s| s.thumb.clone()).unwrap_or_default(),
+            is_album: false,
+            off_done,
+            off_total,
+            is_downloading,
+        }),
     });
     if hero(ui, cx, &header, Some(icon::PLAYLIST), !pl.songs.is_empty(), None, &[], menu) {
         cx.out.push(Action::Play(pl.songs.clone(), 0));
     }
-    let pl_track_ids: Vec<String> = pl.songs.iter().map(|s| s.video_id.clone()).collect();
-    let (off_done, off_total) = crate::offline::playlist_offline_counts(&pl_track_ids);
-    let dl_all_done = off_total > 0 && off_done == off_total;
-    let is_downloading = cx.active_playlists.contains(&pl.id);
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if !pl.songs.is_empty() {
-            let dl_btn_w = if dl_all_done { 132.0 } else if is_downloading { 148.0 } else { 156.0 };
-            let (dl_rect, _) = ui.allocate_exact_size(vec2(dl_btn_w, 32.0), Sense::hover());
-            if dl_all_done {
-                history_status_pill(
-                    ui,
-                    dl_rect,
-                    Id::new(("dl_custom_pl", &pl.id)),
-                    icon::CHECK,
-                    "Downloaded",
-                    Color32::from_rgb(74, 222, 128),
-                    Color32::from_rgb(74, 222, 128),
-                    veil(0.05),
-                );
-            } else if is_downloading {
-                let dl_lbl = if off_done > 0 {
-                    format!("Downloading ({off_done}/{off_total})")
-                } else {
-                    "Downloading...".to_owned()
-                };
-                history_status_pill(
-                    ui,
-                    dl_rect,
-                    Id::new(("dl_custom_pl", &pl.id)),
-                    icon::ARROW_DOWN,
-                    &dl_lbl,
-                    MUTED,
-                    MUTED,
-                    veil(0.05),
-                );
-            } else {
-                let dl_lbl = if off_done > 0 {
-                    format!("Download ({off_done}/{off_total})")
-                } else {
-                    "Download all".to_owned()
-                };
-                let dl_resp = history_action_pill(
-                    ui,
-                    dl_rect,
-                    Id::new(("dl_custom_pl", &pl.id)),
-                    icon::ARROW_DOWN,
-                    &dl_lbl,
-                    TEXT,
-                    TEXT,
-                    veil(0.05),
-                    veil(0.12),
-                );
-                if dl_resp.clicked() {
-                    cx.out.push(Action::DownloadPlaylist {
-                        id: pl.id.clone(),
-                        title: pl.name.clone(),
-                        author: "Custom Playlist".to_owned(),
-                        art_url: pl.songs.first().map(|s| s.thumb.clone()).unwrap_or_default(),
-                        is_album: false,
-                        items: pl.songs.clone(),
-                    });
-                }
-            }
-            if dl_all_done {
-                let rm_id = Id::new(("rm-custom-off-pl", &pl.id));
-                let rm_armed = is_confirm_armed(ui, rm_id);
-                let (rm_r, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
-                let rm_resp = history_action_pill(
-                    ui,
-                    rm_r,
-                    Id::new(("rm_custom_off_pl_btn", &pl.id)),
-                    if rm_armed { icon::CHECK } else { icon::TRASH },
-                    if rm_armed { "Confirm?" } else { "Remove offline" },
-                    if rm_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
-                    if rm_armed { Color32::WHITE } else { MUTED },
-                    if rm_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
-                    if rm_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
-                );
-                if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
-                    cx.out.push(Action::RemoveOfflinePlaylist(pl.id.clone()));
-                }
+        if !pl.songs.is_empty() && dl_all_done {
+            let rm_id = Id::new(("rm-custom-off-pl", &pl.id));
+            let rm_armed = is_confirm_armed(ui, rm_id);
+            let (rm_r, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
+            let rm_resp = history_action_pill(
+                ui,
+                rm_r,
+                Id::new(("rm_custom_off_pl_btn", &pl.id)),
+                if rm_armed { icon::CHECK } else { icon::TRASH },
+                if rm_armed { "Confirm?" } else { "Remove offline" },
+                if rm_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+                if rm_armed { Color32::WHITE } else { MUTED },
+                if rm_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
+                if rm_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
+            );
+            if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
+                cx.out.push(Action::RemoveOfflinePlaylist(pl.id.clone()));
             }
         }
         let del_id = Id::new(("del-pl-confirm", &pl.id));
@@ -4224,100 +4268,54 @@ fn page(ui: &mut Ui, cx: &mut Cx, load: Option<&Load>, pinned: &[Item], query: O
                         mosaic.clear();
                     }
                 }
+                let can_dl = playable && !header.is_artist && !page_songs.is_empty() && !header.browse_id.is_empty();
+                let (off_done, off_total, all_done, is_downloading) = if can_dl {
+                    let track_ids: Vec<String> = page_songs.iter().map(|s| s.video_id.clone()).collect();
+                    let (d, t) = crate::offline::playlist_offline_counts(&track_ids);
+                    (d, t, t > 0 && d == t, cx.active_playlists.contains(&header.browse_id))
+                } else {
+                    (0, 0, false, false)
+                };
+                let is_album = header.browse_id.starts_with("MPRE")
+                    || header.subtitle.to_lowercase().contains("album");
                 let menu = (playable && !header.is_artist).then(|| HeroMenu {
                     songs: &page_songs,
                     find_key: find_key.unwrap(),
                     pinned: Some(saved),
                     allow_share: true,
+                    download: can_dl.then(|| HeroDownload {
+                        id: header.browse_id.clone(),
+                        title: header.title.clone(),
+                        author: header.subtitle.clone(),
+                        art_url: header.thumb.clone(),
+                        is_album,
+                        off_done,
+                        off_total,
+                        is_downloading,
+                    }),
                 });
                 if hero(ui, cx, header, None, playable, Some(saved), &mosaic, menu) {
                     cx.out.push(Action::Play(page_songs.clone(), 0));
                 }
-                if playable && !header.is_artist && !page_songs.is_empty() && !header.browse_id.is_empty() {
-                    let track_ids: Vec<String> = page_songs.iter().map(|s| s.video_id.clone()).collect();
-                    let (off_done, off_total) = crate::offline::playlist_offline_counts(&track_ids);
-                    let all_done = off_total > 0 && off_done == off_total;
-                    let is_downloading = cx.active_playlists.contains(&header.browse_id);
-                    let is_album = header.browse_id.starts_with("MPRE")
-                        || header.subtitle.to_lowercase().contains("album");
+                if can_dl && all_done {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let btn_w = if all_done { 154.0 } else { 172.0 };
-                        let (dl_r, _) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::hover());
-                        if all_done {
-                            history_status_pill(
-                                ui,
-                                dl_r,
-                                Id::new(("dl_browse_pl", &header.browse_id)),
-                                icon::CHECK,
-                                "Downloaded offline",
-                                Color32::from_rgb(74, 222, 128),
-                                Color32::from_rgb(74, 222, 128),
-                                veil(0.06),
-                            );
-                        } else if is_downloading {
-                            let dl_lbl = if off_done > 0 {
-                                format!("Downloading ({off_done}/{off_total})")
-                            } else {
-                                "Downloading...".to_owned()
-                            };
-                            history_status_pill(
-                                ui,
-                                dl_r,
-                                Id::new(("dl_browse_pl", &header.browse_id)),
-                                icon::ARROW_DOWN,
-                                &dl_lbl,
-                                MUTED,
-                                MUTED,
-                                veil(0.06),
-                            );
-                        } else {
-                            let dl_lbl = if off_done > 0 {
-                                format!("Download ({off_done}/{off_total})")
-                            } else {
-                                format!("Download all ({off_total})")
-                            };
-                            let dl_resp = history_action_pill(
-                                ui,
-                                dl_r,
-                                Id::new(("dl_browse_pl", &header.browse_id)),
-                                icon::ARROW_DOWN,
-                                &dl_lbl,
-                                TEXT,
-                                TEXT,
-                                veil(0.06),
-                                veil(0.14),
-                            );
-                            if dl_resp.clicked() {
-                                cx.out.push(Action::DownloadPlaylist {
-                                    id: header.browse_id.clone(),
-                                    title: header.title.clone(),
-                                    author: header.subtitle.clone(),
-                                    art_url: header.thumb.clone(),
-                                    is_album,
-                                    items: page_songs.clone(),
-                                });
-                            }
-                        }
-                        if all_done {
-                            ui.add_space(8.0);
-                            let rm_id = Id::new(("rm-off-pl", &header.browse_id));
-                            let rm_armed = is_confirm_armed(ui, rm_id);
-                            let (rm_r, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
-                            let rm_resp = history_action_pill(
-                                ui,
-                                rm_r,
-                                Id::new(("rm_browse_pl", &header.browse_id)),
-                                if rm_armed { icon::CHECK } else { icon::TRASH },
-                                if rm_armed { "Confirm?" } else { "Remove offline" },
-                                if rm_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
-                                if rm_armed { Color32::WHITE } else { MUTED },
-                                if rm_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
-                                if rm_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
-                            );
-                            if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
-                                cx.out.push(Action::RemoveOfflinePlaylist(header.browse_id.clone()));
-                            }
+                        let rm_id = Id::new(("rm-off-pl", &header.browse_id));
+                        let rm_armed = is_confirm_armed(ui, rm_id);
+                        let (rm_r, _) = ui.allocate_exact_size(vec2(132.0, 32.0), Sense::hover());
+                        let rm_resp = history_action_pill(
+                            ui,
+                            rm_r,
+                            Id::new(("rm_browse_pl", &header.browse_id)),
+                            if rm_armed { icon::CHECK } else { icon::TRASH },
+                            if rm_armed { "Confirm?" } else { "Remove offline" },
+                            if rm_armed { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+                            if rm_armed { Color32::WHITE } else { MUTED },
+                            if rm_armed { Color32::from_rgb(239, 68, 68) } else { veil(0.04) },
+                            if rm_armed { Color32::from_rgb(248, 113, 113) } else { veil(0.10) },
+                        );
+                        if confirm_step_clicked(ui, rm_id, &rm_resp, rm_armed) {
+                            cx.out.push(Action::RemoveOfflinePlaylist(header.browse_id.clone()));
                         }
                     });
                 }
@@ -4669,27 +4667,36 @@ fn search_bar_with_live_results(
     }
     // Live search: every edit arms the debounce timer, which silently
     // prefetches results for the dropdown (drain()).
-    if response.changed() {
+    let flac_id = Id::new("search-flac-toggle");
+    let mut flac_mode: bool = ui.data(|d| d.get_temp(flac_id)).unwrap_or(false);
+    if response.changed() && !flac_mode {
         cx.out.push(Action::TypeSearch);
     }
 
     let drop_id = Id::new("search-live-drop-open");
     let mut open = ui.data(|d| d.get_temp::<bool>(drop_id)).unwrap_or(false);
-    if response.has_focus() {
+    if response.gained_focus() && !flac_mode {
         open = true;
     }
 
     let query_trimmed = query.trim().to_owned();
     if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !query_trimmed.is_empty() {
-        cx.out.push(Action::Go(Route::Search(query_trimmed.clone())));
+        if flac_mode {
+            cx.out.push(Action::ArchiveSearch(query_trimmed.clone()));
+        } else {
+            cx.out.push(Action::Go(Route::Search(query_trimmed.clone())));
+        }
         open = false;
     }
     if open && ui.input(|i| i.key_pressed(Key::Escape)) {
         open = false;
+        response.surrender_focus();
     }
 
     let focus = ui.ctx().animate_bool_with_time(Id::new("search-disc-focus"), response.has_focus(), 0.12);
-    let stroke_col = veil(if is_light { 0.14 } else { 0.08 }).lerp_to_gamma(pal_color, focus);
+    let flac_accent = Color32::from_rgb(56, 189, 248);
+    let stroke_col = veil(if is_light { 0.14 } else { 0.08 })
+        .lerp_to_gamma(if flac_mode { flac_accent } else { pal_color }, focus.max(if flac_mode { 0.65 } else { 0.0 }));
     ui.painter().set(
         background,
         RectShape::new(field, 23.0, veil(if is_light { 0.08 + 0.03 * focus } else { 0.06 + 0.03 * focus }), Stroke::new(1.0 + 0.5 * focus, stroke_col), StrokeKind::Inside),
@@ -4701,12 +4708,44 @@ fn search_bar_with_live_results(
         response.request_focus();
     }
 
+    // Compact FLAC search toggle pill right-aligned directly below the search bar
+    ui.add_space(6.0);
+    let mut toggle_rect = Rect::NOTHING;
+    ui.horizontal(|ui| {
+        let toggle_w = 108.0;
+        let spacer = (width - toggle_w - 2.0).max(0.0);
+        ui.add_space(spacer);
+        let (tr, tresp) = ui.allocate_exact_size(vec2(toggle_w, 24.0), Sense::click());
+        toggle_rect = tr;
+        let thov = hover_of(ui, &tresp);
+        if flac_mode {
+            ui.painter().rect_filled(tr, 12.0, flac_accent.gamma_multiply(0.20 + 0.08 * thov));
+            ui.painter().rect_stroke(tr, 12.0, Stroke::new(1.0_f32, flac_accent.gamma_multiply(0.75)), StrokeKind::Inside);
+            ui.painter().circle_filled(pos2(tr.left() + 13.0, tr.center().y), 3.5, flac_accent);
+            ui.painter().text(pos2(tr.center().x + 6.0, tr.center().y), Align2::CENTER_CENTER, "FLAC Search", bold(11.0), Color32::from_rgb(186, 230, 253));
+        } else {
+            ui.painter().rect_filled(tr, 12.0, veil(0.05 + 0.05 * thov));
+            ui.painter().rect_stroke(tr, 12.0, Stroke::new(1.0_f32, veil(0.10 + 0.08 * thov)), StrokeKind::Inside);
+            ui.painter().circle_filled(pos2(tr.left() + 13.0, tr.center().y), 3.0, m_color.gamma_multiply(0.55));
+            ui.painter().text(pos2(tr.center().x + 6.0, tr.center().y), Align2::CENTER_CENTER, "FLAC Search", medium(11.0), if thov > 0.1 { t_color } else { m_color });
+        }
+        describe(&tresp, "Search Internet Archive for lossless .flac albums");
+        if tresp.clicked() {
+            flac_mode = !flac_mode;
+            ui.data_mut(|d| d.insert_temp(flac_id, flac_mode));
+            if flac_mode {
+                open = false;
+                if !query_trimmed.is_empty() {
+                    cx.out.push(Action::ArchiveSearch(query_trimmed.clone()));
+                }
+            }
+        }
+    });
+
     // The dropdown: recents on an empty query, live results while typing.
-    // Painted with exact rect math inside an explicit max_rect scope, so the
-    // box always spans the search bar and its height follows the row count —
-    // there is no auto-sizing involved that could collapse it.
+    // Disabled when FLAC Search mode is active so YT and Archive stay separate.
     let mut drop_rect = Rect::NOTHING;
-    let show = open && if query_trimmed.is_empty() { !saved.recent_searches.is_empty() } else { true };
+    let show = open && !flac_mode && if query_trimmed.is_empty() { !saved.recent_searches.is_empty() } else { true };
     if show {
         enum DropEntry<'a> {
             Hint(&'static str),
@@ -4756,30 +4795,38 @@ fn search_bar_with_live_results(
                 _ => entries.push(DropEntry::Hint("Searching…")),
             }
         }
-        let row_h = 42.0;
         let visible = entries.len().min(10);
+        let row_h_for = |e: &DropEntry| if matches!(e, DropEntry::Hint(_)) { 28.0 } else { 36.0 };
+        let total_h: f32 = entries.iter().take(visible).map(row_h_for).sum::<f32>() + 10.0;
         let drop_width = bar_rect.width() - 4.0;
-        let pos = pos2(bar_rect.left(), bar_rect.bottom() + 6.0);
-        drop_rect = Rect::from_min_size(pos, vec2(drop_width, visible as f32 * row_h + 8.0));
-        let fill_color = if is_light { Color32::from_rgb(250, 250, 253) } else { panel_bg_color(saved) };
+        let pos = pos2(bar_rect.left() + 2.0, bar_rect.bottom() + 6.0);
+        drop_rect = Rect::from_min_size(pos, vec2(drop_width, total_h));
+        let fill_color = if is_light {
+            Color32::from_rgb(250, 250, 253)
+        } else {
+            Color32::from_rgb(20, 22, 29)
+        };
         let (art, out) = (cx.art, &mut cx.out);
         egui::Area::new(Id::new("search-live-drop"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(drop_rect), |ui| {
-                    // Drop shadow, then the plate.
-                    ui.painter().rect_filled(drop_rect.translate(vec2(0.0, 10.0)).expand(4.0), 24.0, Color32::from_black_alpha(90));
-                    ui.painter().rect_filled(drop_rect, 14.0, fill_color);
-                    ui.painter().rect_stroke(drop_rect, 14.0, Stroke::new(1.0_f32, veil(0.14)), StrokeKind::Inside);
+                    // Clean soft drop shadow + elevated sleek rounded surface
+                    ui.painter().rect_filled(drop_rect.translate(vec2(0.0, 6.0)), 14.0, Color32::from_black_alpha(72));
+                    ui.painter().rect_filled(drop_rect, 12.0, fill_color);
+                    ui.painter().rect_stroke(drop_rect, 12.0, Stroke::new(1.0_f32, veil(if is_light { 0.14 } else { 0.12 })), StrokeKind::Inside);
+                    let mut cur_y = drop_rect.top() + 5.0;
                     for (index, entry) in entries.iter().take(visible).enumerate() {
+                        let rh = row_h_for(entry);
                         let row = Rect::from_min_size(
-                            pos2(drop_rect.left() + 4.0, drop_rect.top() + 4.0 + index as f32 * row_h),
-                            vec2(drop_rect.width() - 8.0, row_h - 2.0),
+                            pos2(drop_rect.left() + 5.0, cur_y),
+                            vec2(drop_rect.width() - 10.0, rh - 2.0),
                         );
+                        cur_y += rh;
                         match entry {
                             DropEntry::Hint(text) => {
-                                ui.painter().text(pos2(row.left() + 8.0, row.center().y), Align2::LEFT_CENTER, *text, bold(11.5), m_color);
+                                ui.painter().text(pos2(row.left() + 10.0, row.center().y), Align2::LEFT_CENTER, *text, bold(10.5), m_color);
                             }
                             DropEntry::Submit | DropEntry::Suggestion(_) | DropEntry::Recent(_) => {
                                 let (text, tint, id, hint) = match entry {
@@ -4824,11 +4871,13 @@ fn search_bar_with_live_results(
             });
     }
 
-    // Clicking anywhere outside the bar or the dropdown dismisses it.
+    // Clicking anywhere outside the bar, toggle, or dropdown dismisses it AND surrenders focus
+    // so it won't immediately reopen on the next frame.
     if open && ui.input(|i| i.pointer.any_pressed()) {
         if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
-            if !bar_rect.contains(pointer) && !drop_rect.contains(pointer) {
+            if !bar_rect.contains(pointer) && !toggle_rect.contains(pointer) && !drop_rect.contains(pointer) {
                 open = false;
+                response.surrender_focus();
             }
         }
     }
@@ -5067,7 +5116,7 @@ fn search_discovery_view(query: &mut String, focus_search: &mut bool, saved: &cr
     }
 }
 
-fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, library_items: &[Item]) {
+fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, library_items: &[Item], archive: &ArchiveView<'_>) {
     let width = ui.available_width();
     let is_light = saved.theme_mode == ThemeMode::Light;
     let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
@@ -5387,12 +5436,374 @@ fn library_page_view(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, librar
             );
         }
         _ => {
-            offline_library_body(ui, cx, saved, false);
+            offline_library_body(ui, cx, saved, archive, false);
         }
     }
 }
 
-fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, show_header: bool) {
+struct ArchiveView<'a> {
+    query: &'a str,
+    results: &'a [crate::archive::ArchiveItem],
+    loading: bool,
+    error: Option<&'a str>,
+    selected: Option<&'a crate::archive::ArchiveItem>,
+    tracks: &'a [crate::archive::ArchiveTrack],
+    tracks_loading: bool,
+}
+
+fn format_secs_mmss(secs: u64) -> String {
+    if secs == 0 {
+        return "—".to_owned();
+    }
+    let m = secs / 60;
+    let s = secs % 60;
+    format!("{m}:{s:02}")
+}
+
+fn archive_flac_view(
+    ui: &mut Ui,
+    cx: &mut Cx,
+    archive: &ArchiveView<'_>,
+    width: f32,
+    t_color: Color32,
+    m_color: Color32,
+    pal_color: Color32,
+    show_search_bar: bool,
+) {
+    let q_id = Id::new("archive-flac-search-input");
+    let mut input: String = ui.data(|d| d.get_temp(q_id)).unwrap_or_else(|| archive.query.to_owned());
+
+    if show_search_bar {
+        // Search bar + Search button
+        let btn_w = 88.0;
+        let gap = 8.0;
+        let bar_w = (width - btn_w - gap).max(120.0);
+        let mut trigger_search = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+            let (search_rect, _) = ui.allocate_exact_size(vec2(bar_w, 38.0), Sense::hover());
+            ui.painter().rect_filled(search_rect, 19.0, veil(0.05));
+            ui.painter().rect_stroke(search_rect, 19.0, Stroke::new(1.0_f32, veil(0.09)), StrokeKind::Inside);
+            ui.painter().text(
+                pos2(search_rect.left() + 16.0, search_rect.center().y),
+                Align2::CENTER_CENTER,
+                icon::MAGNIFYING_GLASS,
+                glyph(14.0),
+                m_color,
+            );
+            let inner = Rect::from_min_max(
+                pos2(search_rect.left() + 36.0, search_rect.top()),
+                pos2(search_rect.right() - if input.is_empty() { 14.0 } else { 32.0 }, search_rect.bottom()),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(egui::Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let te = egui::TextEdit::singleline(&mut input)
+                        .frame(false)
+                        .margin(Margin::ZERO)
+                        .font(sans(13.0))
+                        .text_color(t_color)
+                        .hint_text(RichText::new("Search Internet Archive for lossless FLAC (e.g. bollywood, album, artist)...").color(FAINT))
+                        .desired_width(inner.width());
+                    let resp = ui.add(te);
+                    if resp.changed() {
+                        ui.data_mut(|d| d.insert_temp(q_id, input.clone()));
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        trigger_search = true;
+                    }
+                },
+            );
+            if !input.is_empty() {
+                let clr_r = Rect::from_center_size(pos2(search_rect.right() - 16.0, search_rect.center().y), Vec2::splat(22.0));
+                if icon_button(ui, clr_r, Id::new("archive-clr-q"), icon::X, glyph(12.0), m_color, "Clear search").clicked() {
+                    input.clear();
+                    ui.data_mut(|d| d.insert_temp(q_id, String::new()));
+                }
+            }
+            let (btn_r, _) = ui.allocate_exact_size(vec2(btn_w, 38.0), Sense::hover());
+            let on_pal = contrast_text_for(pal_color);
+            if history_action_pill(
+                ui,
+                btn_r,
+                Id::new("archive-search-btn"),
+                icon::MAGNIFYING_GLASS,
+                "Search",
+                on_pal,
+                on_pal,
+                pal_color,
+                pal_color.lerp_to_gamma(Color32::WHITE, 0.14),
+            ).clicked() {
+                trigger_search = true;
+            }
+        });
+
+        if trigger_search && !input.trim().is_empty() {
+            cx.out.push(Action::ArchiveSearch(input.trim().to_owned()));
+        }
+    }
+
+    ui.add_space(6.0);
+    let flac_dir = crate::offline::get_offline_flac_dir();
+    label(
+        ui,
+        ui.cursor().left_top() + vec2(0.0, 8.0),
+        Align2::LEFT_CENTER,
+        &format!("Saved separately to {}", flac_dir.display()),
+        sans(11.0),
+        FAINT,
+        width,
+    );
+    ui.add_space(22.0);
+
+    if crate::offline::is_offline_mode() {
+        message(
+            ui,
+            icon::CLOUD_ARROW_UP,
+            "Offline Mode is active",
+            "Turn off Offline Mode to search and download lossless FLAC tracks from Internet Archive.",
+        );
+        return;
+    }
+
+    // Selected album / item detail view
+    if let Some(item) = archive.selected {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            let (back_r, _) = ui.allocate_exact_size(vec2(82.0, 30.0), Sense::hover());
+            if history_action_pill(
+                ui,
+                back_r,
+                Id::new("archive-back-btn"),
+                icon::CARET_LEFT,
+                "Back",
+                t_color,
+                t_color,
+                veil(0.06),
+                veil(0.12),
+            ).clicked() {
+                cx.out.push(Action::ArchiveBack);
+            }
+            if !archive.tracks_loading && !archive.tracks.is_empty() {
+                let dl_lbl = format!("Download all ({})", archive.tracks.len());
+                let dl_w = (44.0 + dl_lbl.len() as f32 * 7.2).max(140.0);
+                let (dl_all_r, _) = ui.allocate_exact_size(vec2(dl_w, 30.0), Sense::hover());
+                let on_pal = contrast_text_for(pal_color);
+                if history_action_pill(
+                    ui,
+                    dl_all_r,
+                    Id::new("archive-dl-all"),
+                    icon::ARROW_DOWN,
+                    &dl_lbl,
+                    on_pal,
+                    on_pal,
+                    pal_color,
+                    pal_color.lerp_to_gamma(Color32::WHITE, 0.14),
+                ).clicked() {
+                    cx.out.push(Action::ArchiveDownloadAll(archive.tracks.to_vec()));
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let (hdr, _) = ui.allocate_exact_size(vec2(width, 68.0), Sense::hover());
+        let art_r = Rect::from_min_size(hdr.min, Vec2::splat(60.0));
+        artwork(ui, cx.art, &item.thumb_url, art_r, 8.0);
+        let txt_x = art_r.right() + 14.0;
+        let txt_w = (width - 80.0).max(80.0);
+        label(ui, pos2(txt_x, hdr.top() + 16.0), Align2::LEFT_CENTER, &item.title, bold(18.0), t_color, txt_w);
+        let meta = format!(
+            "{}{}{}{} downloads",
+            if item.creator.is_empty() { "Internet Archive" } else { &item.creator },
+            if item.year.is_empty() { "" } else { " · " },
+            item.year,
+            if item.downloads > 0 { format!(" · {}", item.downloads) } else { String::new() }
+        );
+        label(ui, pos2(txt_x, hdr.top() + 38.0), Align2::LEFT_CENTER, &meta, sans(12.0), m_color, txt_w);
+        ui.add_space(10.0);
+
+        if archive.tracks_loading {
+            message(ui, icon::ARROWS_CLOCKWISE, "Loading tracks...", "Fetching FLAC tracklist from Internet Archive.");
+        } else if let Some(err) = archive.error {
+            message(ui, icon::WARNING, "Failed to load tracks", err);
+        } else if archive.tracks.is_empty() {
+            message(ui, icon::MUSIC_NOTE, "No FLAC files found", "This Archive item does not expose direct .flac audio files.");
+        } else {
+            // Inner search bar to filter tracks inside this Archive collection
+            let f_id = Id::new(("archive-inner-filter", &item.identifier));
+            let mut inner_q: String = ui.data(|d| d.get_temp(f_id)).unwrap_or_default();
+            let (f_rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+            ui.painter().rect_filled(f_rect, 17.0, veil(0.05));
+            ui.painter().rect_stroke(f_rect, 17.0, Stroke::new(1.0_f32, veil(0.09)), StrokeKind::Inside);
+            ui.painter().text(
+                pos2(f_rect.left() + 14.0, f_rect.center().y),
+                Align2::CENTER_CENTER,
+                icon::MAGNIFYING_GLASS,
+                glyph(13.0),
+                m_color,
+            );
+            let f_inner = Rect::from_min_max(
+                pos2(f_rect.left() + 32.0, f_rect.top()),
+                pos2(f_rect.right() - if inner_q.is_empty() { 14.0 } else { 32.0 }, f_rect.bottom()),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(f_inner)
+                    .layout(egui::Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let te = egui::TextEdit::singleline(&mut inner_q)
+                        .frame(false)
+                        .margin(Margin::ZERO)
+                        .font(sans(12.5))
+                        .text_color(t_color)
+                        .hint_text(RichText::new("Search inside this collection (song, artist, filename)...").color(FAINT))
+                        .desired_width(f_inner.width());
+                    if ui.add(te).changed() {
+                        ui.data_mut(|d| d.insert_temp(f_id, inner_q.clone()));
+                    }
+                },
+            );
+            if !inner_q.is_empty() {
+                let clr_r = Rect::from_center_size(pos2(f_rect.right() - 16.0, f_rect.center().y), Vec2::splat(20.0));
+                if icon_button(ui, clr_r, Id::new(("archive-inner-clr", &item.identifier)), icon::X, glyph(11.5), m_color, "Clear filter").clicked() {
+                    inner_q.clear();
+                    ui.data_mut(|d| d.insert_temp(f_id, String::new()));
+                }
+            }
+            ui.add_space(6.0);
+
+            let q_low = inner_q.trim().to_lowercase();
+            let filtered: Vec<(usize, &crate::archive::ArchiveTrack)> = archive
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    q_low.is_empty()
+                        || t.title.to_lowercase().contains(&q_low)
+                        || t.artist.to_lowercase().contains(&q_low)
+                        || t.filename.to_lowercase().contains(&q_low)
+                })
+                .collect();
+            if !q_low.is_empty() {
+                label(
+                    ui,
+                    ui.cursor().left_top() + vec2(4.0, 6.0),
+                    Align2::LEFT_CENTER,
+                    &format!("{} of {} tracks", filtered.len(), archive.tracks.len()),
+                    sans(11.0),
+                    FAINT,
+                    width,
+                );
+                ui.add_space(16.0);
+            }
+            let all_same_num = archive.tracks.len() > 1
+                && archive.tracks.iter().all(|t| t.track_num == archive.tracks[0].track_num);
+
+            if filtered.is_empty() {
+                message(ui, icon::MAGNIFYING_GLASS, "No matching tracks", "Try a different keyword inside this collection.");
+            }
+            for (idx, t) in filtered {
+                let tid = crate::offline::archive_track_id(&t.identifier, &t.filename);
+                let is_saved = crate::offline::is_track_offline(&tid);
+                let (row, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
+                let row_hov = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| row.contains(p)));
+                if row_hov {
+                    ui.painter().rect_filled(row, 8.0, veil(0.05));
+                }
+                let num_s = if all_same_num || t.track_num == 0 {
+                    (idx + 1).to_string()
+                } else {
+                    t.track_num.to_string()
+                };
+                label(ui, pos2(row.left() + 18.0, row.center().y), Align2::CENTER_CENTER, &num_s, sans(12.5), FAINT, 28.0);
+                let title_w = (width - 260.0).max(80.0);
+                label(ui, pos2(row.left() + 40.0, row.center().y - 8.0), Align2::LEFT_CENTER, &t.title, bold(13.5), t_color, title_w);
+                label(ui, pos2(row.left() + 40.0, row.center().y + 9.0), Align2::LEFT_CENTER, &t.artist, sans(11.5), m_color, title_w);
+
+                // Format pill
+                let fmt_text = if t.format_label.is_empty() { "FLAC" } else { &t.format_label };
+                let pill_w = (fmt_text.len() as f32 * 6.5 + 14.0).clamp(40.0, 90.0);
+                let pill_r = Rect::from_center_size(pos2(row.right() - 165.0, row.center().y), vec2(pill_w, 18.0));
+                ui.painter().rect_filled(pill_r, 4.0, Color32::from_rgb(56, 189, 248).gamma_multiply(0.16));
+                ui.painter().text(pill_r.center(), Align2::CENTER_CENTER, fmt_text, bold(9.0), Color32::from_rgb(125, 211, 252));
+
+                let mb = t.size_bytes as f64 / (1024.0 * 1024.0);
+                let size_s = if mb > 0.05 { format!("{mb:.1} MB") } else { String::new() };
+                label(ui, pos2(row.right() - 88.0, row.center().y), Align2::RIGHT_CENTER, &size_s, sans(11.5), FAINT, 56.0);
+                label(ui, pos2(row.right() - 44.0, row.center().y), Align2::RIGHT_CENTER, &format_secs_mmss(t.duration_secs), sans(12.0), m_color, 44.0);
+
+                let act_r = Rect::from_center_size(pos2(row.right() - 18.0, row.center().y), Vec2::splat(28.0));
+                if is_saved {
+                    ui.painter().circle_filled(act_r.center(), 11.0, Color32::from_rgb(74, 222, 128).gamma_multiply(0.18));
+                    ui.painter().text(act_r.center(), Align2::CENTER_CENTER, icon::CHECK, bold(12.0), Color32::from_rgb(74, 222, 128));
+                } else if icon_button(
+                    ui,
+                    act_r,
+                    Id::new(("archive-dl-track", &t.identifier, &t.filename)),
+                    icon::ARROW_DOWN,
+                    glyph(13.0),
+                    t_color,
+                    "Download FLAC",
+                ).clicked() {
+                    cx.out.push(Action::ArchiveDownloadTrack(t.clone()));
+                }
+            }
+        }
+        return;
+    }
+
+    // Search results list
+    if archive.loading {
+        message(ui, icon::ARROWS_CLOCKWISE, "Searching Internet Archive...", "Looking for lossless FLAC releases.");
+    } else if let Some(err) = archive.error {
+        message(ui, icon::WARNING, "Archive search error", err);
+    } else if archive.results.is_empty() {
+        message(
+            ui,
+            icon::MUSIC_NOTE,
+            "Search lossless FLAC on Internet Archive",
+            "Type an album, artist, or soundtrack above and press Enter. Downloads are saved directly as .flac files in offline\\flac\\.",
+        );
+    } else {
+        for item in archive.results {
+            let (row, resp) = ui.allocate_exact_size(vec2(width, 58.0), Sense::click());
+            let hov = hover_of(ui, &resp);
+            if hov > 0.0 {
+                ui.painter().rect_filled(row, 8.0, veil(0.06 * hov));
+            }
+            let art_r = Rect::from_center_size(pos2(row.left() + 28.0, row.center().y), Vec2::splat(44.0));
+            artwork(ui, cx.art, &item.thumb_url, art_r, 6.0);
+            let txt_x = art_r.right() + 12.0;
+            let txt_w = (width - 150.0).max(80.0);
+            label(ui, pos2(txt_x, row.center().y - 9.0), Align2::LEFT_CENTER, &item.title, bold(13.5), t_color, txt_w);
+            let sub = format!(
+                "{}{}{}",
+                if item.creator.is_empty() { "Internet Archive" } else { &item.creator },
+                if item.year.is_empty() { "" } else { " · " },
+                item.year
+            );
+            label(ui, pos2(txt_x, row.center().y + 9.0), Align2::LEFT_CENTER, &sub, sans(12.0), m_color, txt_w);
+            if item.downloads > 0 {
+                label(
+                    ui,
+                    pos2(row.right() - 18.0, row.center().y),
+                    Align2::RIGHT_CENTER,
+                    &format!("{} dl", item.downloads),
+                    sans(11.5),
+                    FAINT,
+                    80.0,
+                );
+            }
+            if resp.clicked() {
+                cx.out.push(Action::ArchiveOpenItem(item.clone()));
+            }
+        }
+    }
+}
+
+fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, archive: &ArchiveView<'_>, show_header: bool) {
     let width = ui.available_width();
     let is_light = saved.theme_mode == ThemeMode::Light;
     let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
@@ -5500,10 +5911,10 @@ fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, sho
 
     ui.add_space(12.0);
 
-    // Filter chips: All Offline, Downloaded, Local Files, Offline Playlists
+    // Filter chips: All Offline, Downloaded, Local Files, FLAC, Playlists
     let sub_id = Id::new("offline-sub-filter");
-    let sub_idx: usize = ui.data(|d| d.get_temp(sub_id)).unwrap_or(0);
-    let tabs = ["All Offline", "Downloaded", "Local Files", "Playlists"];
+    let sub_idx: usize = ui.data(|d| d.get_temp(sub_id)).unwrap_or(0).min(4);
+    let tabs = ["All Offline", "Downloaded", "Local Files", "FLAC", "Playlists"];
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (idx, title) in tabs.iter().enumerate() {
@@ -5553,7 +5964,7 @@ fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, sho
                 .margin(Margin::ZERO)
                 .font(sans(13.0))
                 .text_color(t_color)
-                .hint_text(RichText::new(if sub_idx == 3 { "Filter offline playlists..." } else { "Filter offline songs, artists, albums..." }).color(FAINT))
+                .hint_text(RichText::new(if sub_idx == 4 { "Filter offline playlists..." } else { "Filter offline songs, artists, albums..." }).color(FAINT))
                 .desired_width(inner_search.width());
             if ui.add(te).changed() {
                 ui.data_mut(|d| d.insert_temp(filter_id, filter_text.clone()));
@@ -5571,7 +5982,7 @@ fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, sho
 
     ui.add_space(12.0);
 
-    if sub_idx == 3 {
+    if sub_idx == 4 {
         let filtered_playlists: Vec<_> = playlists
             .iter()
             .filter(|pl| {
@@ -5641,6 +6052,7 @@ fn offline_library_body(ui: &mut Ui, cx: &mut Cx, saved: &crate::app::Saved, sho
         .filter(|t| match sub_idx {
             1 => t.source == crate::offline::OfflineSource::Downloaded,
             2 => t.source == crate::offline::OfflineSource::LocalFile,
+            3 => t.ext.eq_ignore_ascii_case("flac"),
             _ => true,
         })
         .filter(|t| {
@@ -5886,8 +6298,24 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
         stats_view_mode,
         wrap_month_key,
         wrap_year,
+        ref archive_query,
+        ref archive_results,
+        archive_loading,
+        ref archive_error,
+        ref archive_selected,
+        ref archive_tracks,
+        archive_tracks_loading,
         ..
     } = *app;
+    let archive_view = ArchiveView {
+        query: archive_query.as_str(),
+        results: archive_results.as_slice(),
+        loading: archive_loading,
+        error: archive_error.as_deref(),
+        selected: archive_selected.as_ref(),
+        tracks: archive_tracks.as_slice(),
+        tracks_loading: archive_tracks_loading,
+    };
 
     let dl_snap = app.download_manager.snapshot();
     let mut cx = Cx {
@@ -5924,10 +6352,10 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
             ui.set_opacity(shown);
             match &route {
                 Route::Liked => {
-                    library_page_view(ui, &mut cx, saved, &app.library);
+                    library_page_view(ui, &mut cx, saved, &app.library, &archive_view);
                 }
                 Route::Offline => {
-                    offline_library_body(ui, &mut cx, saved, true);
+                    offline_library_body(ui, &mut cx, saved, &archive_view, true);
                 }
                 Route::Recent => history_view(ui, &mut cx, saved),
                 Route::CustomPlaylist(id) => {
@@ -5937,7 +6365,18 @@ fn content(app: &mut App, ui: &mut Ui, out: &mut Vec<Action>) {
                 }
                 Route::Settings(_) => unreachable!(),
                 Route::Search(q) => {
-                    if q.trim().is_empty() {
+                    let flac_mode: bool = ui.data(|d| d.get_temp(Id::new("search-flac-toggle"))).unwrap_or(false);
+                    if flac_mode {
+                        let is_light = saved.theme_mode == ThemeMode::Light;
+                        let t_color = if is_light { Color32::from_rgb(24, 28, 36) } else { TEXT };
+                        let m_color = if is_light { Color32::from_rgb(100, 110, 125) } else { MUTED };
+                        let pal_color = saved.theme_palette.color();
+                        search_bar_with_live_results(query, focus_search, saved, pages, suggestions, suggestions_query, ui, &mut cx);
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Archive FLAC Results").font(bold(17.0)).color(t_color));
+                        ui.add_space(6.0);
+                        archive_flac_view(ui, &mut cx, &archive_view, ui.available_width(), t_color, m_color, pal_color, false);
+                    } else if q.trim().is_empty() {
                         search_discovery_view(query, focus_search, saved, pages, suggestions, suggestions_query, ui, &mut cx);
                     } else {
                         search_bar_with_live_results(query, focus_search, saved, pages, suggestions, suggestions_query, ui, &mut cx);
@@ -9071,6 +9510,43 @@ fn storage_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
                 }
             });
 
+            let flac_cnt = crate::offline::archive_flac_count();
+            let flac_mb = crate::offline::archive_flac_size_bytes() as f64 / (1024.0 * 1024.0);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Archive FLAC Vault: {flac_cnt} tracks · {flac_mb:.1} MB (stored separately in offline\\flac\\)"))
+                    .font(medium(11.5))
+                    .color(t_col),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if ui.add_sized([96.0, 26.0], egui::Button::new(RichText::new("Open Folder").font(medium(11.5)))).clicked() {
+                    out.push(Action::OpenFlacDir);
+                }
+                if flac_cnt > 0 {
+                    let f_clr_id = Id::new("settings-flac-clear");
+                    let f_clr_armed = is_confirm_armed(ui, f_clr_id);
+                    let (f_clr_r, f_clr_resp) = ui.allocate_exact_size(vec2(102.0, 26.0), Sense::click());
+                    let fh = hover_of(ui, &f_clr_resp);
+                    if f_clr_armed {
+                        let bg = Color32::from_rgb(239, 68, 68).lerp_to_gamma(Color32::from_rgb(248, 113, 113), fh);
+                        ui.painter().rect_filled(f_clr_r, 6.0, bg);
+                        ui.painter().rect_stroke(f_clr_r, 6.0, Stroke::new(1.0_f32, veil(0.20)), StrokeKind::Inside);
+                        ui.painter().text(f_clr_r.center(), Align2::CENTER_CENTER, "Confirm?", bold(11.5), Color32::WHITE);
+                    } else {
+                        ui.painter().rect_filled(f_clr_r, 6.0, veil(0.06 + 0.05 * fh));
+                        ui.painter().rect_stroke(f_clr_r, 6.0, Stroke::new(1.0_f32, veil(0.12)), StrokeKind::Inside);
+                        ui.painter().text(f_clr_r.center(), Align2::CENTER_CENTER, "Clear FLAC", medium(11.5), if fh > 0.1 { t_col } else { m_col });
+                    }
+                    if confirm_step_clicked(ui, f_clr_id, &f_clr_resp, f_clr_armed) {
+                        out.push(Action::ClearArchiveFlac);
+                    }
+                }
+            });
+
             let folders = crate::offline::snapshot_local_folders();
             if !folders.is_empty() {
                 ui.add_space(10.0);
@@ -9386,6 +9862,34 @@ fn general_section(ui: &mut Ui, app: &App, out: &mut Vec<Action>) {
             app.saved.song_notifications,
         ) {
             out.push(Action::SetSongNotifications(!app.saved.song_notifications));
+        }
+        if app.saved.song_notifications {
+            ui.horizontal(|ui| {
+                ui.add_space(34.0);
+                ui.label(RichText::new("Toast glass style").font(medium(11.5)).color(MUTED));
+                ui.add_space(8.0);
+                let pal = app.saved.theme_palette.color();
+                for (style, lbl) in [
+                    (crate::app::ToastBgStyle::FrostedAurora, "Frosted Aurora"),
+                    (crate::app::ToastBgStyle::NeonCornerHalos, "Neon Corner Halos"),
+                ] {
+                    let active = app.saved.toast_bg_style == style;
+                    let w = 24.0 + lbl.len() as f32 * 6.8;
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                    let hov = hover_of(ui, &resp);
+                    if active {
+                        ui.painter().rect_filled(r, 13.0, pal);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, lbl, bold(11.5), contrast_text_for(pal));
+                    } else {
+                        ui.painter().rect_filled(r, 13.0, veil(0.06 + 0.05 * hov));
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, lbl, medium(11.5), if hov > 0.1 { TEXT } else { MUTED });
+                    }
+                    if resp.clicked() && !active {
+                        out.push(Action::SetToastBgStyle(style));
+                    }
+                }
+            });
+            ui.add_space(4.0);
         }
         if toggle_row(
             ui,
@@ -16121,8 +16625,10 @@ fn toast_rand(state: &mut u64) -> f32 {
 #[cfg(windows)]
 fn apply_toast_colorkey(title: &str, cached_hwnd: &mut isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, LWA_COLORKEY, SetLayeredWindowAttributes,
-        SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, LWA_COLORKEY,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
     };
     unsafe {
         let mut hwnd = *cached_hwnd as windows_sys::Win32::Foundation::HWND;
@@ -16135,12 +16641,22 @@ fn apply_toast_colorkey(title: &str, cached_hwnd: &mut isize) {
             *cached_hwnd = hwnd as isize;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let wanted = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let wanted = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         if (ex & wanted) != wanted {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | wanted) as isize);
         }
         // Color-key pure magenta RGB(1, 0, 1) -> COLORREF 0x00010001 (invisible background!)
         SetLayeredWindowAttributes(hwnd, 0x0001_0001, 255, LWA_COLORKEY);
+        // Ensure toast stays visible & topmost even when AURI's main window is hidden in tray or minimized.
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }
 
@@ -16148,8 +16664,8 @@ fn apply_toast_colorkey(title: &str, cached_hwnd: &mut isize) {
 fn apply_toast_colorkey(_title: &str, _cached_hwnd: &mut isize) {}
 
 fn song_toast_anchor(canvas_size: Vec2, ppp: f32) -> Pos2 {
-    let margin_r = 12.0;
-    let margin_b = 14.0;
+    let margin_r = -2.0;
+    let margin_b = 1.0;
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::RECT;
@@ -16180,18 +16696,19 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
         return actions;
     };
 
-    const ENTRY_S: f32 = 0.55;
+    const ENTRY_S: f32 = 0.95;
     const HOLD_S: f32 = 4.5;
     const SNAP_WIPE_S: f32 = 2.0;
     const PARTICLE_COUNT: usize = 1200;
     const CHROMA_KEY: Color32 = Color32::from_rgb(1, 0, 1);
 
-    // Extra headroom (top 54px) & right room (82px) so 1200 dust particles drift freely!
+    // Keep card flush against the right and bottom work-area edges.
+    // On Entry, the ENTIRE box slides in from behind the right screen edge.
     let card_size = vec2(376.0, 88.0);
-    let pad_left = 4.0;
-    let pad_right = 88.0;
+    let pad_left = 24.0;
+    let pad_right = 0.0;
     let pad_top = 56.0;
-    let pad_bottom = 6.0;
+    let pad_bottom = 0.0;
     let canvas_size = vec2(
         card_size.x + pad_left + pad_right,
         card_size.y + pad_top + pad_bottom,
@@ -16217,11 +16734,15 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
         return actions;
     }
 
-    // Entry: calm smooth Rise & Fade (0.55s cubic ease-out, zero snap)
+    // Entry: entire card slides smoothly from outside the screen edge into view (0.95s ease-out).
+    // Keep card_alpha at 1.0 because Win32 LWA_COLORKEY is 1-bit transparency.
     let in_t = (elapsed / ENTRY_S).clamp(0.0_f32, 1.0_f32);
     let ease_in = 1.0_f32 - (1.0_f32 - in_t).powi(3);
-    let entry_alpha = ease_in;
-    let rise_y = (1.0_f32 - ease_in) * 18.0;
+    let entry_alpha = 1.0_f32;
+    let slide_x = (1.0_f32 - ease_in) * (card_size.x + 8.0);
+
+    // Force immediate repaint on both parent and toast contexts while animating
+    ctx.request_repaint();
 
     let ppp = ctx
         .input(|i| i.viewport().native_pixels_per_point.unwrap_or(1.0))
@@ -16234,19 +16755,25 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
         .with_decorations(false)
         .with_transparent(false)
         .with_always_on_top()
+        .with_visible(true)
         .with_taskbar(false)
         .with_resizable(false)
         .with_active(false)
         .with_inner_size(canvas_size)
         .with_position(vp_pos);
 
-    let mut close_clicked = false;
     let mut is_hovered = false;
     let mut body_clicked = false;
 
     ctx.show_viewport_immediate(vp_id, builder, |ui_ctx, _class| {
-        ui_ctx.request_repaint_after(Duration::from_millis(16));
+        ui_ctx.request_repaint();
         apply_toast_colorkey(vp_title, &mut toast.colorkey_hwnd);
+        if toast.colorkey_hwnd != 0 && !toast.first_painted {
+            let t0 = std::time::Instant::now();
+            toast.shown_at = t0;
+            toast.last_frame = t0;
+            toast.first_painted = true;
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(CHROMA_KEY))
@@ -16255,21 +16782,30 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                 ui.painter().rect_filled(ui.max_rect(), 0.0, CHROMA_KEY);
 
                 let card_origin = pos2(
-                    ui.max_rect().left() + pad_left,
-                    ui.max_rect().top() + pad_top + rise_y,
+                    ui.max_rect().left() + pad_left + slide_x,
+                    ui.max_rect().top() + pad_top,
                 );
                 let rect = Rect::from_min_size(card_origin, card_size);
                 let rounding = 16.0;
 
-                // Sample dominant album-art color (fallback to theme palette)
+                // Sample dominant album-art color + derive harmonic secondary color directly from the artwork
                 let cover = app.saved.covers.of(&toast.item);
                 let pic = app.art.get(ui_ctx, cover, 64.0);
-                let raw_tint = pic
+                let art_col = pic
                     .map(|p| p.tint)
                     .unwrap_or_else(|| app.saved.theme_palette.color());
-                let art_col = raw_tint.lerp_to_gamma(app.saved.theme_palette.color(), 0.22);
-                let accent_hi = art_col.lerp_to_gamma(Color32::WHITE, 0.44);
-                let accent_btn = art_col.lerp_to_gamma(app.saved.theme_palette.color(), 0.42);
+                // Harmonic hue-rotated companion color so dual-tone glass gradients always match the artwork
+                let art_col2 = {
+                    let [r, g, b, _] = art_col.to_array();
+                    Color32::from_rgb(
+                        ((b as u16 * 3 + r as u16 * 2) / 5) as u8,
+                        ((r as u16 * 2 + g as u16 * 3) / 5) as u8,
+                        ((g as u16 * 2 + b as u16 * 3) / 5) as u8,
+                    )
+                    .lerp_to_gamma(art_col, 0.25)
+                };
+                let accent_hi = art_col.lerp_to_gamma(Color32::WHITE, 0.46);
+                let accent_btn = art_col;
 
                 let sweep_x = if in_exit {
                     (eased_exit * rect.width()).clamp(0.0, rect.width())
@@ -16332,79 +16868,134 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                     let clip_p = ui.painter().with_clip_rect(visible_card);
                     let card_alpha = if in_exit { 1.0 } else { entry_alpha };
 
-                    // Deep obsidian base
-                    let obs_l = Color32::from_rgb(20, 18, 24);
-                    let obs_r = Color32::from_rgb(13, 13, 18);
-                    let left_col = art_col.lerp_to_gamma(obs_l, 0.34).gamma_multiply(card_alpha);
-                    let mid_col = art_col.lerp_to_gamma(obs_r, 0.68).gamma_multiply(card_alpha);
-                    let right_col = obs_r.gamma_multiply(card_alpha);
+                    // Deep obsidian base + artwork-driven 3D glassmorphic background
+                    let obs_l = Color32::from_rgb(17, 19, 27);
+                    let obs_r = Color32::from_rgb(11, 12, 18);
+                    let bg_style = app.saved.toast_bg_style;
+                    let mid_x = rect.left() + rect.width() * 0.48;
+                    let mid_y = rect.top() + rect.height() * 0.50;
 
-                    // True smooth multi-stop vertex-interpolated gradient (ZERO circle banding!)
-                    // First paint solid rounded mask, then blend inner smooth mesh inside rounded inset
-                    clip_p.rect_filled(rect, rounding, left_col);
-                    let mid_x = rect.left() + rect.width() * 0.44;
-                    let mut mesh = egui::Mesh::default();
-                    mesh.colored_vertex(pos2(rect.left(), rect.top()), left_col);
-                    mesh.colored_vertex(pos2(mid_x, rect.top()), mid_col);
-                    mesh.colored_vertex(pos2(rect.right(), rect.top()), right_col);
-                    mesh.colored_vertex(pos2(rect.left(), rect.bottom()), left_col.lerp_to_gamma(obs_l, 0.25));
-                    mesh.colored_vertex(pos2(mid_x, rect.bottom()), mid_col.lerp_to_gamma(obs_r, 0.35));
-                    mesh.colored_vertex(pos2(rect.right(), rect.bottom()), right_col);
-                    mesh.add_triangle(0, 1, 4);
-                    mesh.add_triangle(0, 4, 3);
-                    mesh.add_triangle(1, 2, 5);
-                    mesh.add_triangle(1, 5, 4);
-                    clip_p.add(egui::Shape::mesh(mesh));
+                    match bg_style {
+                        crate::app::ToastBgStyle::FrostedAurora => {
+                            // Smooth diagonal dual-tone album-art aurora gradient
+                            let tl = art_col.lerp_to_gamma(obs_l, 0.30).gamma_multiply(card_alpha);
+                            let tc = art_col2.lerp_to_gamma(obs_l, 0.46).gamma_multiply(card_alpha);
+                            let tr = obs_r.gamma_multiply(card_alpha);
+                            let bl = art_col.lerp_to_gamma(obs_l, 0.52).gamma_multiply(card_alpha);
+                            let bc = art_col2.lerp_to_gamma(obs_r, 0.68).gamma_multiply(card_alpha);
+                            let br = Color32::from_rgb(9, 10, 15).gamma_multiply(card_alpha);
+                            clip_p.rect_filled(rect, 0.0, tr);
+                            let mut mesh = egui::Mesh::default();
+                            mesh.colored_vertex(pos2(rect.left(), rect.top()), tl);
+                            mesh.colored_vertex(pos2(mid_x, rect.top()), tc);
+                            mesh.colored_vertex(pos2(rect.right(), rect.top()), tr);
+                            mesh.colored_vertex(pos2(rect.left(), rect.bottom()), bl);
+                            mesh.colored_vertex(pos2(mid_x, rect.bottom()), bc);
+                            mesh.colored_vertex(pos2(rect.right(), rect.bottom()), br);
+                            mesh.add_triangle(0, 1, 4);
+                            mesh.add_triangle(0, 4, 3);
+                            mesh.add_triangle(1, 2, 5);
+                            mesh.add_triangle(1, 5, 4);
+                            clip_p.add(egui::Shape::mesh(mesh));
+                        }
+                        crate::app::ToastBgStyle::NeonCornerHalos => {
+                            // Dark obsidian base with vibrant opposite-corner artwork halos
+                            let base_dark = Color32::from_rgb(13, 13, 20).gamma_multiply(card_alpha);
+                            let bl_glow = art_col.lerp_to_gamma(obs_l, 0.16).gamma_multiply(card_alpha);
+                            let tr_glow = art_col2.lerp_to_gamma(obs_l, 0.24).gamma_multiply(card_alpha);
+                            let mid_blend = art_col
+                                .lerp_to_gamma(art_col2, 0.5)
+                                .lerp_to_gamma(base_dark, 0.72)
+                                .gamma_multiply(card_alpha);
+                            let mut mesh = egui::Mesh::default();
+                            // 3x3 grid for smooth dual-corner neon bloom with zero banding
+                            mesh.colored_vertex(pos2(rect.left(), rect.top()), base_dark.lerp_to_gamma(bl_glow, 0.25));
+                            mesh.colored_vertex(pos2(mid_x, rect.top()), base_dark.lerp_to_gamma(tr_glow, 0.35));
+                            mesh.colored_vertex(pos2(rect.right(), rect.top()), tr_glow);
+                            mesh.colored_vertex(pos2(rect.left(), mid_y), bl_glow.lerp_to_gamma(base_dark, 0.32));
+                            mesh.colored_vertex(pos2(mid_x, mid_y), mid_blend);
+                            mesh.colored_vertex(pos2(rect.right(), mid_y), base_dark.lerp_to_gamma(tr_glow, 0.32));
+                            mesh.colored_vertex(pos2(rect.left(), rect.bottom()), bl_glow);
+                            mesh.colored_vertex(pos2(mid_x, rect.bottom()), base_dark.lerp_to_gamma(bl_glow, 0.30));
+                            mesh.colored_vertex(pos2(rect.right(), rect.bottom()), base_dark);
+                            for (a, b, c, d) in [(0, 1, 4, 3), (1, 2, 5, 4), (3, 4, 7, 6), (4, 5, 8, 7)] {
+                                mesh.add_triangle(a, b, c);
+                                mesh.add_triangle(a, c, d);
+                            }
+                            clip_p.add(egui::Shape::mesh(mesh));
+                        }
+                    }
 
-                    // Re-key the 4 rounded corners strictly to CHROMA_KEY so zero sharp corners ever appear
+                    // 3D glossy top sheen band (bright specular glass reflection down to mid-card, subtle dark anchor at bottom)
+                    let sheen_h = rect.height() * 0.44;
+                    let mut sheen = egui::Mesh::default();
+                    let s_top = Color32::from_white_alpha(44);
+                    let s_mid = Color32::from_white_alpha(10);
+                    let s_zero = Color32::from_white_alpha(0);
+                    let s_bot = Color32::from_black_alpha(62);
+                    sheen.colored_vertex(pos2(rect.left(), rect.top()), s_top);
+                    sheen.colored_vertex(pos2(rect.right(), rect.top()), s_top);
+                    sheen.colored_vertex(pos2(rect.left(), rect.top() + sheen_h), s_mid);
+                    sheen.colored_vertex(pos2(rect.right(), rect.top() + sheen_h), s_mid);
+                    sheen.colored_vertex(pos2(rect.left(), rect.top() + sheen_h + 12.0), s_zero);
+                    sheen.colored_vertex(pos2(rect.right(), rect.top() + sheen_h + 12.0), s_zero);
+                    sheen.colored_vertex(pos2(rect.left(), rect.bottom()), s_bot);
+                    sheen.colored_vertex(pos2(rect.right(), rect.bottom()), s_bot);
+                    sheen.add_triangle(0, 1, 3);
+                    sheen.add_triangle(0, 3, 2);
+                    sheen.add_triangle(2, 3, 5);
+                    sheen.add_triangle(2, 5, 4);
+                    sheen.add_triangle(4, 5, 7);
+                    sheen.add_triangle(4, 7, 6);
+                    clip_p.add(egui::Shape::mesh(sheen));
+
+                    // Re-key ONLY the 2 left rounded corners strictly to CHROMA_KEY with smooth 28-segment arcs;
+                    // the right edge stays cleanly flush flat against the monitor edge!
                     let r = rounding;
                     for (cx, cy, qx, qy) in [
-                        (rect.left(), rect.top(), rect.left() + r, rect.top() + r),
-                        (rect.right(), rect.top(), rect.right() - r, rect.top() + r),
-                        (rect.right(), rect.bottom(), rect.right() - r, rect.bottom() - r),
-                        (rect.left(), rect.bottom(), rect.left() + r, rect.bottom() - r),
+                        (rect.left() - 1.0, rect.top() - 1.0, rect.left() + r, rect.top() + r),
+                        (rect.left() - 1.0, rect.bottom() + 1.0, rect.left() + r, rect.bottom() - r),
                     ] {
-                        let corner_box = Rect::from_two_pos(pos2(cx, cy), pos2(qx, qy));
-                        let mut cp = egui::epaint::PathShape::convex_polygon(
-                            {
-                                let mut pts = vec![pos2(cx, cy)];
-                                let steps = 10;
-                                let start_ang = if cx == rect.left() && cy == rect.top() {
-                                    std::f32::consts::PI
-                                } else if cx == rect.right() && cy == rect.top() {
-                                    -std::f32::consts::FRAC_PI_2
-                                } else if cx == rect.right() && cy == rect.bottom() {
-                                    0.0
-                                } else {
-                                    std::f32::consts::FRAC_PI_2
-                                };
-                                for s in 0..=steps {
-                                    let a = start_ang + (s as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
-                                    pts.push(pos2(qx + a.cos() * r, qy + a.sin() * r));
-                                }
-                                pts
-                            },
-                            CHROMA_KEY,
-                            Stroke::NONE,
-                        );
+                        let steps = 28;
+                        let start_ang = if cy < qy {
+                            std::f32::consts::PI
+                        } else {
+                            std::f32::consts::FRAC_PI_2
+                        };
+                        let mut pts = vec![pos2(cx, cy)];
+                        for s in 0..=steps {
+                            let a = start_ang + (s as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+                            pts.push(pos2(qx + a.cos() * r, qy + a.sin() * r));
+                        }
+                        let mut cp = egui::epaint::PathShape::convex_polygon(pts, CHROMA_KEY, Stroke::NONE);
                         cp.fill = CHROMA_KEY;
-                        let _ = corner_box;
                         clip_p.add(egui::Shape::Path(cp));
                     }
 
-                    // Subtle rounded outer glass border + specular top edge
+                    // 3D inner bevel rim (opaque colors so ZERO alpha halo against CHROMA_KEY!)
+                    let rim_hi = art_col.lerp_to_gamma(Color32::WHITE, 0.42);
+                    let rim_left = art_col.lerp_to_gamma(Color32::WHITE, 0.24);
+                    let rim_bot = Color32::from_rgb(7, 7, 11);
+                    let inner_r = egui::CornerRadius {
+                        nw: r as u8,
+                        sw: r as u8,
+                        ne: 0,
+                        se: 0,
+                    };
                     clip_p.rect_stroke(
-                        rect,
-                        rounding,
-                        Stroke::new(1.0_f32, accent_hi.lerp_to_gamma(Color32::WHITE, 0.2).gamma_multiply(0.30 * card_alpha)),
+                        rect.shrink(0.5),
+                        inner_r,
+                        Stroke::new(1.0_f32, rim_left),
                         StrokeKind::Inside,
                     );
+                    // Crisp top specular lip & deep bottom shadow lip for tactile 3D glass depth
                     clip_p.line_segment(
-                        [
-                            pos2(rect.left() + rounding, rect.top() + 1.0),
-                            pos2(rect.right() - rounding, rect.top() + 1.0),
-                        ],
-                        Stroke::new(1.0_f32, Color32::from_white_alpha((44.0 * card_alpha) as u8)),
+                        [pos2(rect.left() + r, rect.top() + 1.0), pos2(rect.right(), rect.top() + 1.0)],
+                        Stroke::new(1.2_f32, rim_hi),
+                    );
+                    clip_p.line_segment(
+                        [pos2(rect.left() + r, rect.bottom() - 1.0), pos2(rect.right(), rect.bottom() - 1.0)],
+                        Stroke::new(1.2_f32, rim_bot),
                     );
 
                     // Album cover thumbnail
@@ -16419,6 +17010,9 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                         Stroke::new(1.0_f32, Color32::from_white_alpha((32.0 * card_alpha) as u8)),
                         StrokeKind::Inside,
                     );
+
+                    // Register card background interaction FIRST so buttons on top receive clicks properly!
+                    let card_resp = ui.interact(rect, Id::new("glass-toast-card"), Sense::click());
 
                     // Right-side playback controls
                     let ctrl_y = rect.center().y - 1.0;
@@ -16465,23 +17059,10 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                         Color32::from_white_alpha(((188.0 + 67.0 * next_h) * card_alpha) as u8),
                     );
 
-                    // Close button on hover
-                    let close_r = Rect::from_center_size(pos2(rect.right() - 14.0, rect.top() + 14.0), vec2(20.0, 20.0));
-                    let close_resp = ui.interact(close_r, Id::new("toast-close"), Sense::click());
-                    is_hovered = ui_ctx.input(|i| i.pointer.hover_pos().is_some_and(|pos| rect.contains(pos)));
-                    if is_hovered || close_resp.hovered() {
-                        let ch = hover_of(ui, &close_resp);
-                        if ch > 0.0 {
-                            clip_p.circle_filled(close_r.center(), 9.0, Color32::from_white_alpha((32.0 * ch * card_alpha) as u8));
-                        }
-                        clip_p.text(
-                            close_r.center(),
-                            Align2::CENTER_CENTER,
-                            icon::X,
-                            glyph(10.5),
-                            Color32::from_white_alpha(((165.0 + 90.0 * ch) * card_alpha) as u8),
-                        );
-                    }
+                    is_hovered = card_resp.hovered()
+                        || prev_resp.hovered()
+                        || play_resp.hovered()
+                        || next_resp.hovered();
 
                     // Text stack clipped to visible_card
                     let text_l = art_rect.right() + 12.0;
@@ -16517,33 +17098,6 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                         text_w,
                     );
 
-                    // Sleek bottom progress bar
-                    let p_dur = app.player.duration_ms();
-                    let dur = if p_dur > 0 {
-                        p_dur
-                    } else {
-                        parse_duration_str_to_ms(&toast.item.duration).unwrap_or(0)
-                    };
-                    let frac = if dur > 0 {
-                        (app.player.position_ms() as f32 / dur as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let track_r = Rect::from_min_max(
-                        pos2(rect.left() + rounding * 0.65, rect.bottom() - 4.0),
-                        pos2(rect.right() - rounding * 0.65, rect.bottom() - 1.2),
-                    );
-                    clip_p.rect_filled(track_r, 1.5, Color32::from_white_alpha((32.0 * card_alpha) as u8));
-                    let fill_w = track_r.width() * frac;
-                    if fill_w > 1.0 {
-                        clip_p.rect_filled(
-                            Rect::from_min_size(track_r.min, vec2(fill_w, track_r.height())),
-                            1.5,
-                            accent_hi.gamma_multiply(card_alpha),
-                        );
-                    }
-
-                    let card_resp = ui.interact(rect, Id::new("glass-toast-card"), Sense::click());
                     if prev_resp.clicked() {
                         actions.push(Action::Previous);
                     }
@@ -16553,9 +17107,7 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
                     if next_resp.clicked() {
                         actions.push(Action::Next);
                     }
-                    if close_resp.clicked() {
-                        close_clicked = true;
-                    } else if card_resp.clicked()
+                    if card_resp.clicked()
                         && !prev_resp.clicked()
                         && !play_resp.clicked()
                         && !next_resp.clicked()
@@ -16598,9 +17150,7 @@ pub fn draw_song_toast(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
     });
 
     toast.hovered = is_hovered;
-    if close_clicked {
-        app.song_toast = None;
-    } else if body_clicked {
+    if body_clicked {
         app.song_toast = None;
         app.hidden_in_tray = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
